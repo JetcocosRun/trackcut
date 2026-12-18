@@ -6,7 +6,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use trackcut_core::extract::{default_track_path, prepare_extract, ExtractContainer, ExtractPlan};
 use trackcut_core::model::{format_duration, format_size, OutputContainer, StreamKind};
-use trackcut_core::plan::{default_output_path, parse_ranges, parse_time_ms, paths_equal, prepare};
+use trackcut_core::plan::{parse_ranges, parse_time_ms, paths_equal, prepare, OutputNames};
 use trackcut_core::{
     estimate_delay, probe, run_extract, run_mux, ExecEvent, ExtraInput, ExtraTrack, MediaInfo,
     MuxPlan, SplitSpec, ToolPaths,
@@ -79,7 +79,7 @@ enum Command {
         #[arg(long = "add", value_name = "FILE")]
         add: Vec<PathBuf>,
         /// Сдвиг добавленных дорожек, мс (положительный — позже).
-        #[arg(long = "add-delay", default_value_t = 0)]
+        #[arg(long = "add-delay", default_value_t = 0, allow_negative_numbers = true)]
         add_delay: i64,
         /// Сдвиг своей дорожки: UID:МС, можно повторять (например 2:-250).
         #[arg(long = "delay", value_name = "UID:MS")]
@@ -623,11 +623,7 @@ fn cmd_mux(
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("."))
             });
-            default_output_path(&input, container, "_clean")
-                .components()
-                .next_back()
-                .map(|name| dir.join(name.as_os_str()))
-                .unwrap_or_else(|| dir.join("output"))
+            OutputNames::default().reserve(&input, &dir, container, "_clean", overwrite)
         }
     };
 
@@ -687,8 +683,10 @@ fn cmd_mux(
     }
 
     let prepared = prepare(&info, &plan, tools).map_err(|err| err.to_string())?;
-    for warning in &prepared.warnings {
-        ui.warn(warning);
+    if dry_run {
+        for warning in &prepared.warnings {
+            ui.warn(warning);
+        }
     }
     eprintln!(
         "{}",
@@ -744,18 +742,14 @@ fn cmd_mux(
     })
     .map_err(|err| err.to_string())?;
 
-    eprintln!("\r100.0%");
+    eprintln!();
     ui.say(&ui.f("Готово: {}", &[outcome.output.display().to_string()]));
-    for warning in &outcome.warnings {
-        ui.say(&format!("  ! {}", ui.s(warning)));
-    }
     if let Some(line) = last_line {
         ui.say(&ui.f("последняя строка лога: {}", &[line]));
     }
 
     if ui.json {
-        let value =
-            serde_json::json!({ "output": &outcome.output, "plan": &plan, "verified": true });
+        let value = serde_json::json!({ "output": &outcome.output, "plan": &plan, "verified": outcome.verified });
         ui.emit(&value)?;
     }
     Ok(())
@@ -924,8 +918,10 @@ fn cmd_extract(
     };
 
     let prepared = prepare_extract(&info, &plan, tools).map_err(|err| err.to_string())?;
-    for warning in &prepared.warnings {
-        ui.warn(warning);
+    if dry_run {
+        for warning in &prepared.warnings {
+            ui.warn(warning);
+        }
     }
     eprintln!(
         "{}",
@@ -978,11 +974,8 @@ fn cmd_extract(
     })
     .map_err(|err| err.to_string())?;
 
-    eprintln!("\r100.0%");
+    eprintln!();
     ui.say(&ui.f("Сохранено: {}", &[outcome.output.display().to_string()]));
-    for warning in &outcome.warnings {
-        ui.say(&format!("  ! {}", ui.s(warning)));
-    }
     if let Some(line) = last_line {
         ui.say(&ui.f("последняя строка лога: {}", &[line]));
     }
@@ -1099,16 +1092,22 @@ fn apply_delays(
     delays: &[String],
 ) -> Result<(), String> {
     for value in delays {
-        let (uid, ms) = value
-            .split_once(':')
-            .ok_or_else(|| ui.f("сдвиг задаётся как UID:МС, получено «{}»", std::slice::from_ref(value)))?;
+        let (uid, ms) = value.split_once(':').ok_or_else(|| {
+            ui.f(
+                "сдвиг задаётся как UID:МС, получено «{}»",
+                std::slice::from_ref(value),
+            )
+        })?;
         let uid: usize = uid
             .trim()
             .parse()
             .map_err(|_| ui.f("не номер дорожки в «{}»", std::slice::from_ref(value)))?;
-        let uid = uid
-            .checked_sub(1)
-            .ok_or_else(|| ui.f("номера дорожек начинаются с 1 в «{}»", std::slice::from_ref(value)))?;
+        let uid = uid.checked_sub(1).ok_or_else(|| {
+            ui.f(
+                "номера дорожек начинаются с 1 в «{}»",
+                std::slice::from_ref(value),
+            )
+        })?;
         let ms: i64 = ms
             .trim()
             .parse()

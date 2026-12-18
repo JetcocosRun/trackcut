@@ -24,12 +24,21 @@ fn main() {
     let resource = out.join("trackcut_icon.rc");
     let object = out.join("trackcut_icon.o");
 
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
     let rc = format!(
-        "1 ICON \"{}\"\n1 VERSIONINFO\nFILEVERSION 0,1,0,0\nPRODUCTVERSION 0,1,0,0\n\
+        "1 ICON \"{}\"\n1 VERSIONINFO\nFILEVERSION {numeric}\nPRODUCTVERSION {numeric}\n\
          FILEFLAGSMASK 0x3fL\nFILEFLAGS 0x0L\nFILEOS 0x40004L\nFILETYPE 0x1L\nFILESUBTYPE 0x0L\n\
          BEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904b0\"\n    BEGIN\n\
          VALUE \"FileDescription\", \"TrackCut - remove tracks without re-encoding\"\n\
          VALUE \"ProductName\", \"TrackCut\"\n\
+         VALUE \"FileVersion\", \"{version}\"\n\
+         VALUE \"ProductVersion\", \"{version}\"\n\
          VALUE \"OriginalFilename\", \"trackcut.exe\"\n    END\n  END\n\
          BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n",
         icon.display().to_string().replace('\\', "/")

@@ -372,6 +372,12 @@ impl StreamInfo {
             || raw == "srt"
     }
 
+    pub fn needs_mov_text(&self) -> bool {
+        self.kind == StreamKind::Subtitle
+            && self.is_text_subtitle()
+            && !self.codec_raw.eq_ignore_ascii_case("mov_text")
+    }
+
     pub fn is_image_subtitle(&self) -> bool {
         let raw = self.codec_raw.to_ascii_lowercase();
         raw.contains("pgs")

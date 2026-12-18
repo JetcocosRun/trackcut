@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::model::{Backend, MediaInfo};
-use crate::plan::{prepare, CommandSpec, MuxPlan, PreparedCommand};
+use crate::plan::{paths_equal, prepare, CommandSpec, MuxPlan, PreparedCommand};
 use crate::sys::hidden_command;
 use crate::tools::ToolPaths;
 
@@ -22,15 +22,12 @@ pub enum ExecEvent {
 
 #[derive(Debug, Clone)]
 pub struct MuxOutcome {
+    /// Все выходные файлы удалось прочитать и сверить с планом.
+    pub verified: bool,
     pub output: PathBuf,
     pub backend: Backend,
     pub warnings: Vec<String>,
     pub log: Vec<String>,
-}
-
-struct Line {
-    is_stderr: bool,
-    text: String,
 }
 
 pub fn run_mux(
@@ -40,13 +37,33 @@ pub fn run_mux(
     cancel: Arc<AtomicBool>,
     on_event: impl FnMut(ExecEvent),
 ) -> Result<MuxOutcome> {
+    run_mux_protected(info, plan, tools, &[], cancel, on_event)
+}
+
+/// При пакетной сборке даже нумерованные части не должны заменять исходники других заданий.
+pub fn run_mux_protected(
+    info: &MediaInfo,
+    plan: &MuxPlan,
+    tools: &ToolPaths,
+    protected: &[PathBuf],
+    cancel: Arc<AtomicBool>,
+    on_event: impl FnMut(ExecEvent),
+) -> Result<MuxOutcome> {
     let prepared = prepare(info, plan, tools)?;
-    run_prepared(prepared, info.duration_ms, cancel, on_event, |part| {
-        match crate::verify::verify_output(part, info, plan, tools) {
-            Ok(report) => Ok(report.warnings),
-            Err(err) => Err(err),
-        }
-    })
+    let mut inputs = vec![info.path.as_path(), &plan.input];
+    inputs.extend(protected.iter().map(PathBuf::as_path));
+    inputs.extend(plan.append.iter().map(PathBuf::as_path));
+    inputs.extend(plan.chapters_file.as_deref());
+    inputs.extend(plan.extras.iter().map(|extra| extra.info.path.as_path()));
+    run_prepared(
+        prepared,
+        info.duration_ms,
+        plan.overwrite,
+        &inputs,
+        cancel,
+        on_event,
+        |part| crate::verify::verify_output(part, info, plan, tools),
+    )
 }
 
 /// Сохраняет выбранные дорожки в отдельный файл (mka/mks/mkv).
@@ -58,26 +75,59 @@ pub fn run_extract(
     on_event: impl FnMut(ExecEvent),
 ) -> Result<MuxOutcome> {
     let prepared = crate::extract::prepare_extract(info, plan, tools)?;
-    run_prepared(prepared, info.duration_ms, cancel, on_event, |part| {
-        crate::verify::verify_extract(part, info, plan, tools)
-    })
+    run_prepared(
+        prepared,
+        info.duration_ms,
+        plan.overwrite,
+        &[&info.path, &plan.input],
+        cancel,
+        on_event,
+        |part| crate::verify::verify_extract_report(part, info, plan, tools),
+    )
 }
 
 fn run_prepared(
     prepared: PreparedCommand,
     duration_ms: Option<u64>,
+    overwrite: bool,
+    inputs: &[&Path],
     cancel: Arc<AtomicBool>,
     mut on_event: impl FnMut(ExecEvent),
-    verify: impl FnOnce(&Path) -> Result<Vec<String>>,
+    verify: impl Fn(&Path) -> Result<crate::verify::VerifyReport>,
 ) -> Result<MuxOutcome> {
-    let spec = prepared.spec;
+    let mut spec = prepared.spec;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     for warning in &prepared.warnings {
         on_event(ExecEvent::Warning(warning.clone()));
     }
 
-    if spec.output_part.exists() {
-        let _ = std::fs::remove_file(&spec.output_part);
+    // Изолируем и обычный .part, и все части mkvmerge. TempDir убирает
+    // только файлы этого запуска, в том числе при отмене и ошибках.
+    let parent = spec
+        .output_final
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".trackcut-")
+        .tempdir_in(parent)?;
+    let part = staging.path().join("output.part").with_added_extension(
+        spec.output_part
+            .extension()
+            .ok_or_else(|| Error::InvalidPlan("не задан формат результата".into()))?,
+    );
+    // Меняем только аргумент вывода: путь исходника может совпадать с шаблоном .part.
+    let output_arg = match spec.backend {
+        Backend::Mkvmerge => spec.args.get_mut(2), // --gui-mode -o <путь>
+        Backend::Ffmpeg => spec.args.last_mut(),
     }
+    .filter(|arg| **arg == spec.output_part.as_os_str())
+    .ok_or_else(|| Error::InvalidPlan("не найден аргумент выходного файла".into()))?;
+    *output_arg = part.as_os_str().to_owned();
+    spec.output_part = part;
 
     let mut command = hidden_command(&spec.program);
     command
@@ -93,25 +143,24 @@ fn run_prepared(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let (tx, rx) = mpsc::channel::<Line>();
+    let (tx, rx) = mpsc::channel::<String>();
 
     if let Some(stdout) = stdout {
-        spawn_reader(stdout, false, tx.clone());
+        spawn_reader(stdout, tx.clone());
     }
     if let Some(stderr) = stderr {
-        spawn_reader(stderr, true, tx.clone());
+        spawn_reader(stderr, tx.clone());
     }
     drop(tx);
 
     let mut log: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = prepared.warnings.clone();
+    let mut warnings: Vec<String> = prepared.warnings;
     let mut last_percent: f32 = 0.0;
 
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            cleanup_outputs(&spec);
             return Err(Error::Cancelled);
         }
 
@@ -158,18 +207,7 @@ fn run_prepared(
     };
 
     if !success {
-        let stderr_tail = log
-            .iter()
-            .rev()
-            .take(20)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = std::fs::remove_file(&spec.output_part);
-        cleanup_outputs(&spec);
+        let stderr_tail = log[log.len().saturating_sub(20)..].join("\n");
         return Err(Error::CommandFailed {
             program: spec.program.display().to_string(),
             code,
@@ -177,6 +215,7 @@ fn run_prepared(
         });
     }
 
+    let reported = warnings.len();
     if code == 1 {
         warnings.push(
             "mkvmerge завершился с предупреждениями — проверьте лог (результат обычно корректен)"
@@ -184,173 +223,147 @@ fn run_prepared(
         );
     }
 
+    let outputs = output_files(&spec)?;
+    // Проверяем весь набор до публикации первой части.
+    for (part, target) in &outputs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if std::fs::metadata(part)?.len() == 0 {
+            return Err(Error::Other(format!(
+                "создан пустой файл: {}",
+                target.display()
+            )));
+        }
+        if target.try_exists()? {
+            if !overwrite {
+                return Err(Error::OutputExists(target.clone()));
+            }
+            let resolved = target.canonicalize()?;
+            if inputs.iter().any(|input| {
+                paths_equal(input, target)
+                    || input
+                        .canonicalize()
+                        .is_ok_and(|path| paths_equal(&path, &resolved))
+            }) {
+                return Err(Error::InvalidPlan(format!(
+                    "результат совпадает с исходным файлом: {}",
+                    target.display()
+                )));
+            }
+            if !target.is_file() {
+                return Err(Error::OutputExists(target.clone()));
+            }
+        }
+    }
+    let mut verified = true;
+    for (part, _) in &outputs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let report = verify(part)?;
+        verified &= report.verified;
+        warnings.extend(report.warnings);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    for (part, target) in &outputs {
+        publish(part, target, overwrite)?;
+    }
+    for warning in &warnings[reported..] {
+        on_event(ExecEvent::Warning(warning.clone()));
+    }
     if spec.split.is_some() {
-        return finish_split(spec, warnings, log, verify, on_event);
+        on_event(ExecEvent::Message(format!(
+            "нарезка: {} файл(ов) — {}",
+            outputs.len(),
+            parent.display()
+        )));
     }
-
-    let metadata = std::fs::metadata(&spec.output_part).map_err(|err| {
-        Error::Other(format!(
-            "инструмент отработал, но выходной файл не создан: {err}"
-        ))
-    })?;
-    if metadata.len() == 0 {
-        let _ = std::fs::remove_file(&spec.output_part);
-        return Err(Error::Other(
-            "создан пустой выходной файл — операция прервана".to_string(),
-        ));
-    }
-
-    match verify(&spec.output_part) {
-        Ok(extra_warnings) => {
-            warnings.extend(extra_warnings);
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&spec.output_part);
-            return Err(err);
-        }
-    }
-
-    if spec.output_final.exists() {
-        std::fs::remove_file(&spec.output_final)?;
-    }
-    std::fs::rename(&spec.output_part, &spec.output_final)?;
-
     on_event(ExecEvent::Progress(1.0));
     Ok(MuxOutcome {
-        output: spec.output_final,
+        verified,
+        output: outputs[0].1.clone(),
         backend: spec.backend,
         warnings,
         log,
     })
 }
 
-/// Убирает временные файлы, включая части нарезки `<part>-NNN`.
-fn cleanup_outputs(spec: &CommandSpec) {
-    let _ = std::fs::remove_file(&spec.output_part);
-    for part in split_parts(spec) {
-        let _ = std::fs::remove_file(part);
+fn publish(part: &Path, target: &Path, overwrite: bool) -> Result<()> {
+    // Без предварительного удаления старого файла. При запрете перезаписи
+    // защищаемся и от файла, появившегося после предварительной проверки.
+    if overwrite {
+        std::fs::rename(part, target)?;
+    } else {
+        tempfile::TempPath::try_from_path(part)?
+            .persist_noclobber(target)
+            .map_err(|err| {
+                if err.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::OutputExists(target.to_path_buf())
+                } else {
+                    Error::Io(err.error)
+                }
+            })?;
     }
+    Ok(())
 }
 
-/// Файлы, которые mkvmerge создал в режиме `--split`.
-fn split_parts(spec: &CommandSpec) -> Vec<PathBuf> {
-    let (Some(parent), Some(stem)) = (
-        spec.output_part.parent(),
-        spec.output_part
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string()),
-    ) else {
-        return Vec::new();
-    };
-    let extension = spec
+fn output_files(spec: &CommandSpec) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if spec.split.is_none() || spec.output_part.is_file() {
+        return Ok(vec![(spec.output_part.clone(), spec.output_final.clone())]);
+    }
+    let dir = spec
         .output_part
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let prefix = format!("{stem}-");
-    let mut parts: Vec<PathBuf> = std::fs::read_dir(parent)
-        .map(|dir| {
-            dir.filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    let name = path.file_name().map(|n| n.to_string_lossy().to_string());
-                    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-                    name.is_some_and(|name| name.starts_with(&prefix))
-                        && ext.as_deref() == Some(extension.as_str())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    parts.sort();
-    parts
-}
-
-/// Нарезка: mkvmerge пишет `<stem>.part-001.mkv`, отдаём пользователю `<stem>-001.mkv`.
-fn finish_split(
-    spec: CommandSpec,
-    mut warnings: Vec<String>,
-    log: Vec<String>,
-    verify: impl FnOnce(&Path) -> Result<Vec<String>>,
-    mut on_event: impl FnMut(ExecEvent),
-) -> Result<MuxOutcome> {
-    let mut parts = split_parts(&spec);
-    let single = parts.is_empty() && spec.output_part.is_file();
-    if single {
-        // Если часть одна, mkvmerge пишет её без числового суффикса.
-        parts.push(spec.output_part.clone());
-    }
-    if parts.is_empty() {
-        return Err(Error::Other(
-            "нарезка не создала ни одного файла — проверьте диапазон и лог mkvmerge".to_string(),
-        ));
-    }
-
-    match verify(&parts[0]) {
-        Ok(extra) => warnings.extend(extra),
-        Err(err) => {
-            cleanup_outputs(&spec);
-            return Err(err);
+        .parent()
+        .ok_or_else(|| Error::InvalidPlan("не задан каталог нарезки".into()))?;
+    let stem = spec
+        .output_final
+        .file_stem()
+        .ok_or_else(|| Error::InvalidPlan("не задано имя файла".into()))?;
+    let mut outputs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let part = entry.path();
+        if !entry.file_type()?.is_file() || part.extension() != spec.output_part.extension() {
+            continue;
         }
-    }
-
-    let (Some(parent), Some(stem)) = (
-        spec.output_final.parent(),
-        spec.output_final
+        let Some(number) = part
             .file_stem()
-            .map(|s| s.to_string_lossy().to_string()),
-    ) else {
-        cleanup_outputs(&spec);
-        return Err(Error::Other(
-            "не удалось определить папку для частей нарезки".to_string(),
-        ));
-    };
-
-    let mut finals = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let target = if single {
-            spec.output_final.clone()
-        } else {
-            let name = part
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let suffix = name
-                .rsplit_once('-')
-                .map(|(_, suffix)| suffix.to_string())
-                .unwrap_or_else(|| name.clone());
-            parent.join(format!("{stem}-{suffix}"))
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("output.part-"))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
         };
-        if target.exists() {
-            std::fs::remove_file(&target)?;
-        }
-        std::fs::rename(part, &target)?;
-        finals.push(target);
+        let mut name = stem.to_owned();
+        name.push("-");
+        name.push(number);
+        let target = spec
+            .output_final
+            .with_file_name(name)
+            .with_added_extension(part.extension().unwrap());
+        outputs.push((part, target));
     }
-
-    on_event(ExecEvent::Message(format!(
-        "нарезка: {} файл(ов) — {}",
-        finals.len(),
-        parent.display()
-    )));
-    on_event(ExecEvent::Progress(1.0));
-
-    Ok(MuxOutcome {
-        output: finals[0].clone(),
-        backend: spec.backend,
-        warnings,
-        log,
-    })
+    if outputs.is_empty() {
+        return Err(Error::Other(
+            "нарезка не создала ни одного файла — проверьте диапазон и лог mkvmerge".into(),
+        ));
+    }
+    outputs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(outputs)
 }
 
-fn spawn_reader<R: Read + Send + 'static>(reader: R, is_stderr: bool, tx: mpsc::Sender<Line>) {
+fn spawn_reader<R: Read + Send + 'static>(reader: R, tx: mpsc::Sender<String>) {
     std::thread::spawn(move || {
         let reader = BufReader::new(reader);
         for line in reader.split(b'\n') {
             match line {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
-                    if !text.is_empty() {
-                        let _ = tx.send(Line { is_stderr, text });
+                    if !text.is_empty() && tx.send(text).is_err() {
+                        break;
                     }
                 }
                 Err(_) => break,
@@ -360,7 +373,7 @@ fn spawn_reader<R: Read + Send + 'static>(reader: R, is_stderr: bool, tx: mpsc::
 }
 
 fn process_line(
-    line: &Line,
+    line: &str,
     backend: &Backend,
     duration_ms: Option<u64>,
     log: &mut Vec<String>,
@@ -368,7 +381,7 @@ fn process_line(
     last_percent: &mut f32,
     on_event: &mut impl FnMut(ExecEvent),
 ) {
-    let text = line.text.trim();
+    let text = line.trim();
     if text.is_empty() {
         return;
     }
@@ -379,7 +392,9 @@ fn process_line(
     }
 
     if let Some(percent) = parse_progress(text, backend, duration_ms) {
-        if (percent - *last_percent).abs() >= 0.005 || percent >= 1.0 {
+        // Последний процент оставляем для проверки и переименования.
+        let percent = percent.min(0.99);
+        if percent - *last_percent >= 0.005 {
             *last_percent = percent;
             on_event(ExecEvent::Progress(percent.clamp(0.0, 1.0)));
         }
@@ -405,13 +420,7 @@ fn process_line(
         return;
     }
 
-    let lower = text.to_ascii_lowercase();
-    let is_warning = line.is_stderr
-        || lower.contains("warning")
-        || lower.contains("deprecated")
-        || lower.contains("error");
-
-    if !text.starts_with("#GUI#") && (is_warning || !line.is_stderr) {
+    if !text.starts_with("#GUI#") {
         on_event(ExecEvent::Message(text.to_string()));
     }
 }
@@ -458,6 +467,20 @@ pub fn version_of(program: &OsStr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_without_overwrite_rejects_a_late_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("temp.mkv");
+        let target = dir.path().join("target.mkv");
+        std::fs::write(&part, b"new").unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        assert!(matches!(
+            publish(&part, &target, false),
+            Err(Error::OutputExists(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
 
     #[test]
     fn parses_mkvmerge_gui_progress() {

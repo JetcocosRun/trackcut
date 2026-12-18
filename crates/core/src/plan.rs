@@ -112,7 +112,7 @@ impl SplitSpec {
     }
 
     /// Значение для `mkvmerge --split`.
-    pub fn mkvmerge_value(&self, duration_ms: Option<u64>) -> Option<String> {
+    pub fn mkvmerge_value(&self, _duration_ms: Option<u64>) -> Option<String> {
         if let Some(size) = self.size.as_deref() {
             return Some(format!("size:{size}"));
         }
@@ -120,7 +120,6 @@ impl SplitSpec {
             return Some(format!("duration:{}", format_timestamp(ms)));
         }
         if !self.ranges.is_empty() {
-            let end = duration_ms.unwrap_or(0);
             let parts: Vec<String> = self
                 .ranges
                 .iter()
@@ -128,7 +127,7 @@ impl SplitSpec {
                     format!(
                         "{}-{}",
                         format_timestamp(*start),
-                        format_timestamp(finish.unwrap_or(end))
+                        finish.map(format_timestamp).unwrap_or_default()
                     )
                 })
                 .collect();
@@ -187,7 +186,8 @@ pub fn parse_time_ms(text: &str) -> Option<u64> {
         }
         _ => return None,
     };
-    Some((seconds * 1000.0).round() as u64)
+    let ms = (seconds * 1000.0).round();
+    (ms < u64::MAX as f64).then_some(ms as u64)
 }
 
 /// Разбирает диапазоны вида `00:01:00-00:05:00, 00:10:00-`.
@@ -322,12 +322,6 @@ pub fn prepare(info: &MediaInfo, plan: &MuxPlan, tools: &ToolPaths) -> Result<Pr
     let output_final = plan.output.clone();
     let output_part = part_path(&output_final, plan.container.extension());
 
-    if let Some(parent) = output_final.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
     let spec = match backend {
         Backend::Mkvmerge => {
             let program = tools.mkvmerge()?;
@@ -343,7 +337,7 @@ pub fn prepare(info: &MediaInfo, plan: &MuxPlan, tools: &ToolPaths) -> Result<Pr
         }
         Backend::Ffmpeg => {
             let program = tools.ffmpeg()?;
-            let args = ffmpeg_args(info, plan, &output_part);
+            let args = ffmpeg_args(info, plan, &output_part)?;
             CommandSpec {
                 backend,
                 program,
@@ -371,10 +365,8 @@ fn resolve_backend(
         .chain(plan.extra_streams())
         .all(|stream| stream.mkv_id.is_some());
 
-    let needs_mkvmerge = plan.split.is_some()
-        || !plan.append.is_empty()
-        || plan.chapters_file.is_some()
-        || plan.keep.iter().any(|track| track.delay_ms != 0);
+    let needs_mkvmerge =
+        plan.split.is_some() || !plan.append.is_empty() || plan.chapters_file.is_some();
 
     let prefer_mkvmerge = needs_mkvmerge
         || (plan.container.supports_mkvmerge()
@@ -479,7 +471,25 @@ pub fn validate(info: &MediaInfo, plan: &MuxPlan) -> Result<Vec<String>> {
         return Err(Error::OutputExists(plan.output.clone()));
     }
 
+    if plan.backend == Some(Backend::Mkvmerge) && !plan.container.supports_mkvmerge() {
+        return Err(Error::InvalidPlan(
+            "mkvmerge не поддерживает вывод в MP4/MOV".into(),
+        ));
+    }
+    if plan.backend == Some(Backend::Ffmpeg)
+        && (plan.split.is_some() || !plan.append.is_empty() || plan.chapters_file.is_some())
+    {
+        return Err(Error::InvalidPlan(
+            "для нарезки, склейки и импорта глав требуется mkvmerge".into(),
+        ));
+    }
+
     if let Some(split) = &plan.split {
+        if split.duration_ms == Some(0) {
+            return Err(Error::InvalidPlan(
+                "длительность части должна быть больше нуля".into(),
+            ));
+        }
         if split.is_empty() {
             return Err(Error::InvalidPlan(
                 "нарезка выбрана, но не задан размер или диапазон".to_string(),
@@ -520,6 +530,11 @@ pub fn validate(info: &MediaInfo, plan: &MuxPlan) -> Result<Vec<String>> {
     }
 
     if let Some(chapters) = &plan.chapters_file {
+        if paths_equal(chapters, &plan.output) {
+            return Err(Error::InvalidPlan(
+                "выходной файл совпадает с файлом глав".into(),
+            ));
+        }
         if !chapters.is_file() {
             return Err(Error::InvalidPlan(format!(
                 "файл глав не найден: {}",
@@ -603,16 +618,6 @@ fn validate_extras(plan: &MuxPlan, warnings: &mut Vec<String>) -> Result<()> {
             }
         }
 
-        let delays: std::collections::BTreeSet<i64> =
-            extra.tracks.iter().map(|track| track.delay_ms).collect();
-        if delays.len() > 1 {
-            warnings.push(format!(
-                "в «{}» разные сдвиги у дорожек — для ffmpeg применится первый ({:+} мс)",
-                extra.info.path.display(),
-                extra.tracks[0].delay_ms
-            ));
-        }
-
         if !extra.info.attachments.is_empty() && plan.keep_attachments {
             warnings.push(format!(
                 "вложения из «{}» не переносятся — берутся только дорожки",
@@ -652,24 +657,17 @@ fn check_container_compatibility(
     }
 
     if plan.container.is_mp4_family() {
-        let image_subs: Vec<&StreamInfo> = kept
+        if kept
             .iter()
-            .copied()
-            .filter(|stream| stream.kind == StreamKind::Subtitle && stream.is_image_subtitle())
-            .collect();
-        if !image_subs.is_empty() {
+            .any(|stream| stream.kind == StreamKind::Subtitle && stream.is_image_subtitle())
+        {
             return Err(Error::InvalidPlan(
                 "MP4/MOV не поддерживает графические субтитры (PGS/VobSub). Удалите их или выберите MKV."
                     .to_string(),
             ));
         }
 
-        let text_subs: Vec<&StreamInfo> = kept
-            .iter()
-            .copied()
-            .filter(|stream| stream.kind == StreamKind::Subtitle && stream.is_text_subtitle())
-            .collect();
-        if !text_subs.is_empty() {
+        if kept.iter().any(|stream| stream.needs_mov_text()) {
             if plan.convert_subtitles_to_mov_text {
                 warnings.push(
                     "субтитры будут сконвертированы в MOV text — это единственное исключение из правила «без перекодирования»"
@@ -740,7 +738,7 @@ fn mkvmerge_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<Os
     }
     args.push("-B".into());
 
-    if !plan.keep_chapters && plan.chapters_file.is_none() {
+    if !plan.keep_chapters || plan.chapters_file.is_some() {
         args.push("--no-chapters".into());
     }
     if !plan.keep_tags {
@@ -866,71 +864,78 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
-fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = Vec::new();
-    for arg in ["-hide_banner", "-nostdin", "-y", "-i"] {
-        args.push(arg.into());
-    }
-    args.push(info.path.clone().into_os_string());
+pub(crate) fn ffmpeg_index(stream: &StreamInfo) -> Result<usize> {
+    stream.ff_index.ok_or_else(|| {
+        Error::InvalidPlan(format!(
+            "нет индекса ffmpeg для дорожки «{}» — проверьте ffprobe",
+            stream.display_name()
+        ))
+    })
+}
 
-    let extras: Vec<&ExtraInput> = plan
-        .extras
+fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Result<Vec<OsString>> {
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        info.path.clone().into_os_string(),
+    ];
+    // -itsoffset действует на весь вход. Открываем источник один раз на
+    // каждый сдвиг, сохраняя порядок -map и вход 0 для тегов и глав.
+    let mut inputs = std::collections::HashMap::from([((&info.path, 0i64), 0usize)]);
+    let mut maps: Vec<OsString> = Vec::new();
+    let mut convert = Vec::new();
+    let tracks = plan
+        .keep
         .iter()
-        .filter(|extra| !extra.tracks.is_empty())
-        .collect();
-
-    for extra in &extras {
-        // ffmpeg задаёт сдвиг на весь вход, поэтому берём первый ненулевой.
-        if let Some(delay) = extra
-            .tracks
-            .iter()
-            .map(|track| track.delay_ms)
-            .find(|d| *d != 0)
-        {
-            args.push("-itsoffset".into());
-            args.push(format!("{:.3}", delay as f64 / 1000.0).into());
-        }
-        args.push("-i".into());
-        args.push(extra.info.path.clone().into_os_string());
-    }
-
-    let mut has_text_subtitles = false;
-    for entry in &plan.keep {
-        let Some(stream) = info.streams.get(entry.uid) else {
-            continue;
-        };
-        if stream.kind == StreamKind::Subtitle && stream.is_text_subtitle() {
-            has_text_subtitles = true;
-        }
-        let Some(index) = stream.ff_index else {
-            continue;
-        };
-        args.push("-map".into());
-        args.push(format!("0:{index}").into());
-    }
-
-    for (position, extra) in extras.iter().enumerate() {
-        let input_index = position + 1;
-        for track in &extra.tracks {
-            let Some(stream) = extra.info.streams.get(track.uid) else {
-                continue;
-            };
-            if stream.kind == StreamKind::Subtitle && stream.is_text_subtitle() {
-                has_text_subtitles = true;
+        .map(|t| (info, t.uid, t.delay_ms, t.default, t.forced))
+        .chain(plan.extras.iter().flat_map(|extra| {
+            extra
+                .tracks
+                .iter()
+                .map(move |t| (&extra.info, t.uid, t.delay_ms, t.default, t.forced))
+        }));
+    for (position, (source, uid, delay, default, forced)) in tracks.enumerate() {
+        let stream = &source.streams[uid]; // проверено в validate
+        let index = ffmpeg_index(stream)?;
+        let next = inputs.len();
+        let input = inputs.entry((&source.path, delay)).or_insert_with(|| {
+            if delay != 0 {
+                args.push("-itsoffset".into());
+                args.push(format!("{:.3}", delay as f64 / 1000.0).into());
             }
-            let Some(index) = stream.ff_index else {
-                continue;
-            };
-            args.push("-map".into());
-            args.push(format!("{input_index}:{index}").into());
+            args.push("-i".into());
+            args.push(source.path.clone().into_os_string());
+            next
+        });
+        if plan.container.is_mp4_family()
+            && plan.convert_subtitles_to_mov_text
+            && stream.needs_mov_text()
+        {
+            convert.push(position);
+        }
+        maps.push("-map".into());
+        maps.push(format!("{input}:{index}").into());
+        let mut flags = String::new();
+        for (flag, name) in [(default, "default"), (forced, "forced")] {
+            if let Some(enabled) = flag {
+                flags.push(if enabled { '+' } else { '-' });
+                flags.push_str(name);
+            }
+        }
+        if !flags.is_empty() {
+            maps.push(format!("-disposition:{position}").into());
+            maps.push(flags.into());
         }
     }
+    args.extend(maps);
 
     args.push("-c".into());
     args.push("copy".into());
 
-    if plan.convert_subtitles_to_mov_text && has_text_subtitles && plan.container.is_mp4_family() {
-        args.push("-c:s".into());
+    for position in convert {
+        args.push(format!("-c:{position}").into());
         args.push("mov_text".into());
     }
 
@@ -953,7 +958,7 @@ fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<OsSt
     args.push("error".into());
 
     args.push(output_part.into());
-    args
+    Ok(args)
 }
 
 pub(crate) fn part_path(output: &Path, extension: &str) -> PathBuf {
@@ -967,25 +972,21 @@ pub(crate) fn part_path(output: &Path, extension: &str) -> PathBuf {
 }
 
 pub fn paths_equal(a: &Path, b: &Path) -> bool {
-    let normalize = |path: &Path| {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        };
-        let cleaned = path_clean(&absolute);
-        #[cfg(windows)]
-        {
-            cleaned.to_string_lossy().to_lowercase()
-        }
-        #[cfg(not(windows))]
-        {
-            cleaned.to_string_lossy().into_owned()
-        }
+    path_key(a) == path_key(b)
+}
+
+fn path_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
     };
-    normalize(a) == normalize(b)
+    let cleaned = path_clean(&absolute);
+    #[cfg(windows)]
+    let cleaned = PathBuf::from(cleaned.to_string_lossy().to_lowercase());
+    cleaned
 }
 
 fn path_clean(path: &Path) -> PathBuf {
@@ -1005,20 +1006,41 @@ fn path_clean(path: &Path) -> PathBuf {
 /// Имя выходного файла по умолчанию: `<stem>_clean.<ext>`.
 pub fn default_output_path(input: &Path, container: OutputContainer, suffix: &str) -> PathBuf {
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
-    let stem = input
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "output".to_string());
-    let mut candidate = parent.join(format!("{stem}{suffix}.{}", container.extension()));
-    let mut index = 1;
-    while candidate.exists() {
-        candidate = parent.join(format!(
-            "{stem}{suffix} ({index}).{}",
-            container.extension()
-        ));
-        index += 1;
+    OutputNames::default().reserve(input, parent, container, suffix, false)
+}
+
+/// Имена, уже занятые исходниками или другими заданиями одной очереди.
+#[derive(Default)]
+pub struct OutputNames {
+    taken: std::collections::HashSet<PathBuf>,
+}
+
+impl OutputNames {
+    pub fn protect(&mut self, path: &Path) {
+        self.taken.insert(path_key(path));
     }
-    candidate
+
+    pub fn reserve(
+        &mut self,
+        input: &Path,
+        dir: &Path,
+        container: OutputContainer,
+        suffix: &str,
+        overwrite: bool,
+    ) -> PathBuf {
+        let stem = input
+            .file_stem()
+            .unwrap_or_else(|| std::ffi::OsStr::new("output"))
+            .to_string_lossy();
+        let ext = container.extension();
+        let mut candidate = dir.join(format!("{stem}{suffix}.{ext}"));
+        let mut index = 1;
+        while (!overwrite && candidate.exists()) || !self.taken.insert(path_key(&candidate)) {
+            candidate = dir.join(format!("{stem}{suffix} ({index}).{ext}"));
+            index += 1;
+        }
+        candidate
+    }
 }
 
 #[cfg(test)]
@@ -1117,6 +1139,80 @@ mod tests {
     }
 
     #[test]
+    fn batch_names_respect_sources_and_prior_jobs_even_with_overwrite() {
+        let mut names = OutputNames::default();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        names.protect(&dir.join("clip_clean.mkv"));
+        let mut reserve =
+            |path: &str| names.reserve(Path::new(path), dir, OutputContainer::Mkv, "_clean", true);
+        assert_eq!(reserve("a/clip.mp4"), dir.join("clip_clean (1).mkv"));
+        assert_eq!(reserve("b/clip.mkv"), dir.join("clip_clean (2).mkv"));
+    }
+
+    #[test]
+    fn ffmpeg_reuses_inputs_by_delay_and_keeps_track_order() {
+        let info = sample_info();
+        let mut plan = plan(OutputContainer::Mp4, vec![0, 1, 2]);
+        plan.keep[1].delay_ms = 250;
+        plan.keep[2].delay_ms = 250;
+        let mut extra = dub_extra(0);
+        extra
+            .info
+            .streams
+            .push(stream(StreamKind::Audio, 1, 1, "A_AAC", "eng"));
+        extra.tracks.push(ExtraTrack {
+            uid: 1,
+            delay_ms: -125,
+            default: None,
+            forced: None,
+        });
+        plan.extras.push(extra);
+        let line = command_line(&prepare(&info, &plan, &tools()).unwrap());
+        assert_eq!(line.matches("-i input.mkv").count(), 2);
+        assert!(
+            line.contains("-i dub.mka -itsoffset -0.125 -i dub.mka"),
+            "{line}"
+        );
+        assert!(
+            line.contains("-map 0:0 -map 1:1 -map 1:2 -map 2:0 -disposition:3 +default -map 3:1"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_indices_and_incompatible_backends() {
+        let mut info = sample_info();
+        info.streams[1].ff_index = None;
+        let mut job = plan(OutputContainer::Mp4, vec![0, 1]);
+        assert!(matches!(
+            prepare(&info, &job, &tools()),
+            Err(Error::InvalidPlan(_))
+        ));
+        job.backend = Some(Backend::Mkvmerge);
+        assert!(matches!(
+            prepare(&info, &job, &tools()),
+            Err(Error::InvalidPlan(_))
+        ));
+        let mut split = plan(OutputContainer::Mkv, vec![0]);
+        split.backend = Some(Backend::Ffmpeg);
+        split.split = Some(SplitSpec::by_duration(5000));
+        assert!(matches!(
+            prepare(&info, &split, &tools()),
+            Err(Error::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn mp4_copies_existing_mov_text() {
+        let mut info = sample_info();
+        info.streams[3].codec_raw = "mov_text".into();
+        let plan = plan(OutputContainer::Mp4, vec![0, 3]);
+        let line = command_line(&prepare(&info, &plan, &tools()).unwrap());
+        assert!(line.contains("-c copy") && !line.contains("mov_text"));
+    }
+
+    #[test]
     fn mkvmerge_keeps_only_selected_tracks() {
         let info = sample_info();
         let plan = plan(OutputContainer::Mkv, vec![0, 1]);
@@ -1168,7 +1264,7 @@ mod tests {
         converted.convert_subtitles_to_mov_text = true;
         converted.backend = Some(Backend::Ffmpeg);
         let line = command_line(&prepare(&info, &converted, &tools()).unwrap());
-        assert!(line.contains("-c:s mov_text"), "{line}");
+        assert!(line.contains("-c:1 mov_text"), "{line}");
     }
 
     #[test]
@@ -1262,6 +1358,13 @@ mod tests {
         assert_eq!(parse_time_ms("00:01:30.5"), Some(90_500));
         assert_eq!(parse_time_ms("1:02:03"), Some(3_723_000));
         assert_eq!(parse_time_ms("abc"), None);
+        assert_eq!(parse_time_ms("inf"), None);
+        assert_eq!(parse_time_ms("1e30"), None);
+        let open = SplitSpec::by_ranges(vec![(5000, None)]);
+        assert_eq!(
+            open.mkvmerge_value(None).as_deref(),
+            Some("parts:00:00:05.000-")
+        );
         assert_eq!(parse_time_ms("-5"), None);
 
         assert_eq!(
@@ -1316,7 +1419,8 @@ mod tests {
         assert!(line.contains("--chapters"), "{line}");
         assert!(line.contains(&chapters.display().to_string()), "{line}");
         assert!(line.contains(&format!("+ {}", second.display())), "{line}");
-        assert!(!line.contains("--no-chapters"), "{line}");
+        // При импорте главы заменяют исходные, иначе mkvmerge создаёт две редакции.
+        assert!(line.contains("--no-chapters"), "{line}");
 
         let _ = std::fs::remove_file(chapters);
         let _ = std::fs::remove_file(second);

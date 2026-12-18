@@ -10,6 +10,7 @@ use crate::tools::ToolPaths;
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
+    pub verified: bool,
     pub streams_expected: usize,
     pub streams_found: usize,
     pub duration_delta_ms: Option<i64>,
@@ -40,7 +41,7 @@ pub fn verify_output(
     }
     report.streams_expected = expected.values().sum();
 
-    let output_info = match probe::probe(output, tools) {
+    let output_info = match probe::probe_output(output, tools) {
         Ok(info) => info,
         Err(err) => {
             // Не валим готовый файл из-за капризов probe, но честно сообщаем.
@@ -51,25 +52,8 @@ pub fn verify_output(
         }
     };
 
-    let mut actual: HashMap<StreamKind, usize> = HashMap::new();
-    for stream in &output_info.streams {
-        if stream.kind.is_selectable() {
-            *actual.entry(stream.kind).or_default() += 1;
-        }
-    }
-    report.streams_found = actual.values().sum();
-
-    for (kind, count) in &expected {
-        let found = actual.get(kind).copied().unwrap_or(0);
-        if found != *count {
-            return Err(Error::Verify(format!(
-                "{}: ожидалось дорожек {}, получено {}",
-                kind.label_ru(),
-                count,
-                found
-            )));
-        }
-    }
+    report.streams_found = check_streams(&expected, &output_info)?;
+    report.verified = true;
 
     if plan.split.is_none() && plan.append.is_empty() {
         if let (Some(before), Some(after)) = (input.duration_ms, output_info.duration_ms) {
@@ -84,7 +68,7 @@ pub fn verify_output(
         }
     }
 
-    if plan.convert_subtitles_to_mov_text {
+    if plan.convert_subtitles_to_mov_text && plan.container.is_mp4_family() {
         if let Some(stream) = output_info
             .streams
             .iter()
@@ -109,14 +93,26 @@ pub fn verify_extract(
     plan: &ExtractPlan,
     tools: &ToolPaths,
 ) -> Result<Vec<String>> {
-    let mut warnings = Vec::new();
-    let info = match probe::probe(output, tools) {
+    verify_extract_report(output, input, plan, tools).map(|report| report.warnings)
+}
+
+pub(crate) fn verify_extract_report(
+    output: &Path,
+    input: &MediaInfo,
+    plan: &ExtractPlan,
+    tools: &ToolPaths,
+) -> Result<VerifyReport> {
+    let mut report = VerifyReport {
+        streams_expected: plan.tracks.len(),
+        ..Default::default()
+    };
+    let info = match probe::probe_output(output, tools) {
         Ok(info) => info,
         Err(err) => {
-            warnings.push(format!(
+            report.warnings.push(format!(
                 "не удалось проверить извлечённую дорожку ({err}); файл создан, проверьте вручную"
             ));
-            return Ok(warnings);
+            return Ok(report);
         }
     };
 
@@ -127,16 +123,24 @@ pub fn verify_extract(
         }
     }
 
-    let mut actual: HashMap<StreamKind, usize> = HashMap::new();
-    for stream in &info.streams {
-        if stream.kind.is_selectable() {
-            *actual.entry(stream.kind).or_default() += 1;
-        }
+    report.streams_found = check_streams(&expected, &info)?;
+    report.verified = true;
+
+    if expected.len() > 1 {
+        report
+            .warnings
+            .push("в файле несколько типов дорожек — проверьте, что взяли нужные".to_string());
     }
 
-    for (kind, count) in &expected {
-        let found = actual.get(kind).copied().unwrap_or(0);
-        if found != *count {
+    Ok(report)
+}
+
+fn check_streams(expected: &HashMap<StreamKind, usize>, output: &MediaInfo) -> Result<usize> {
+    let mut total = 0;
+    for kind in [StreamKind::Video, StreamKind::Audio, StreamKind::Subtitle] {
+        let count = expected.get(&kind).copied().unwrap_or_default();
+        let found = output.kind_count(kind);
+        if found != count {
             return Err(Error::Verify(format!(
                 "{}: ожидалось дорожек {}, получено {}",
                 kind.label_ru(),
@@ -144,11 +148,7 @@ pub fn verify_extract(
                 found
             )));
         }
+        total += found;
     }
-
-    if expected.len() > 1 {
-        warnings.push("в файле несколько типов дорожек — проверьте, что взяли нужные".to_string());
-    }
-
-    Ok(warnings)
+    Ok(total)
 }

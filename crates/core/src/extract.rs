@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::{human_language, Backend, MediaInfo, StreamInfo, StreamKind};
-use crate::plan::{part_path, paths_equal, CommandSpec, PreparedCommand};
+use crate::plan::{ffmpeg_index, part_path, paths_equal, CommandSpec, PreparedCommand};
 use crate::tools::ToolPaths;
 
 /// Во что сохраняем отдельную дорожку.
@@ -99,15 +99,9 @@ pub fn prepare_extract(
     let output_final = plan.output.clone();
     let output_part = part_path(&output_final, plan.container.extension());
 
-    if let Some(parent) = output_final.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
     let (program, args) = match backend {
         Backend::Mkvmerge => (tools.mkvmerge()?, mkvmerge_args(info, plan, &output_part)),
-        Backend::Ffmpeg => (tools.ffmpeg()?, ffmpeg_args(info, plan, &output_part)),
+        Backend::Ffmpeg => (tools.ffmpeg()?, ffmpeg_args(info, plan, &output_part)?),
     };
 
     Ok(PreparedCommand {
@@ -201,7 +195,7 @@ fn validate_extract(info: &MediaInfo, plan: &ExtractPlan) -> Result<Vec<String>>
         }
     }
 
-    if paths_equal(&plan.input, &plan.output) {
+    if paths_equal(&plan.input, &plan.output) || paths_equal(&info.path, &plan.output) {
         return Err(Error::InvalidPlan(
             "нельзя сохранить дорожку поверх исходного файла".to_string(),
         ));
@@ -286,7 +280,7 @@ fn mkvmerge_args(info: &MediaInfo, plan: &ExtractPlan, output_part: &Path) -> Ve
     args
 }
 
-fn ffmpeg_args(info: &MediaInfo, plan: &ExtractPlan, output_part: &Path) -> Vec<OsString> {
+fn ffmpeg_args(info: &MediaInfo, plan: &ExtractPlan, output_part: &Path) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
     for arg in ["-hide_banner", "-nostdin", "-y", "-i"] {
         args.push(arg.into());
@@ -297,9 +291,7 @@ fn ffmpeg_args(info: &MediaInfo, plan: &ExtractPlan, output_part: &Path) -> Vec<
         let Some(stream) = info.streams.get(*uid) else {
             continue;
         };
-        let Some(index) = stream.ff_index else {
-            continue;
-        };
+        let index = ffmpeg_index(stream)?;
         args.push("-map".into());
         args.push(format!("0:{index}").into());
     }
@@ -324,7 +316,7 @@ fn ffmpeg_args(info: &MediaInfo, plan: &ExtractPlan, output_part: &Path) -> Vec<
     args.push("error".into());
 
     args.push(output_part.into());
-    args
+    Ok(args)
 }
 
 /// Имя файла по умолчанию: `<исходник>.<язык>.<название>.<ext>`.

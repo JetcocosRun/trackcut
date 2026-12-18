@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "trackcut"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "rfd",
@@ -3770,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "trackcut-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde_json",
@@ -3779,10 +3779,11 @@ dependencies = [
 
 [[package]]
 name = "trackcut-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "which",

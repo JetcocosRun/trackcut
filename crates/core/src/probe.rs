@@ -80,6 +80,41 @@ pub fn probe(path: &Path, tools: &ToolPaths) -> Result<MediaInfo> {
     Ok(info)
 }
 
+/// Для проверки результата нужны только типы дорожек, кодеки и длительность.
+/// Не сканируем пакеты, не читаем теги и не запускаем второй инструмент без необходимости.
+pub(crate) fn probe_output(path: &Path, tools: &ToolPaths) -> Result<MediaInfo> {
+    let mut info = MediaInfo::new(path);
+    if let Some(ffprobe) = tools.ffprobe.as_deref() {
+        let args = [
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_name,codec_type:stream_disposition=attached_pic:format=duration",
+            "-of",
+            "json",
+        ];
+        match run_json(ffprobe, &args, path) {
+            Ok(json) => {
+                apply_ffprobe(&mut info, &json);
+                if !info.streams.is_empty() {
+                    return Ok(info);
+                }
+            }
+            Err(err) if tools.mkvmerge.is_none() => return Err(err),
+            Err(err) => tracing::debug!("ffprobe: {err}"),
+        }
+    }
+    if let Some(mkvmerge) = tools.mkvmerge.as_deref() {
+        apply_mkvmerge(&mut info, &run_json(mkvmerge, &["-J"], path)?);
+    }
+    if info.streams.is_empty() {
+        return Err(Error::Unsupported(
+            "не удалось прочитать дорожки результата".into(),
+        ));
+    }
+    Ok(info)
+}
+
 fn estimate_missing_bitrates(info: &mut MediaInfo, input: &Path, tools: &ToolPaths) {
     let needs_estimate = info.streams.iter().any(|stream| {
         matches!(stream.kind, StreamKind::Video | StreamKind::Audio) && stream.bitrate.is_none()
@@ -424,26 +459,26 @@ fn apply_ffprobe(info: &mut MediaInfo, json: &Value) {
     let ff_streams = json
         .get("streams")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
-    let mut used = vec![false; ff_streams.len()];
-
-    // Обогащаем дорожки, полученные из mkvmerge, метаданными ffprobe.
-    for stream in &mut info.streams {
-        let position = ff_streams
-            .iter()
-            .enumerate()
-            .position(|(index, candidate)| !used[index] && ff_kind(candidate) == stream.kind);
-        if let Some(index) = position {
-            used[index] = true;
-            enrich(stream, &ff_streams[index]);
+    // В пределах каждого типа сохраняем порядок дорожек. Не копируем
+    // JSON и не ищем следующую дорожку с начала массива на каждом шаге.
+    if !info.streams.is_empty() {
+        let mut by_kind = std::collections::HashMap::new();
+        for stream in ff_streams.iter().rev() {
+            by_kind
+                .entry(ff_kind(stream))
+                .or_insert_with(Vec::new)
+                .push(stream);
         }
-    }
-
-    // Если mkvmerge недоступен — строим список из ffprobe.
-    if info.streams.is_empty() {
-        for stream in &ff_streams {
+        for stream in &mut info.streams {
+            if let Some(ff) = by_kind.get_mut(&stream.kind).and_then(Vec::pop) {
+                enrich(stream, ff);
+            }
+        }
+    } else {
+        for stream in ff_streams {
             let kind = ff_kind(stream);
             let mut info_stream = StreamInfo {
                 kind,
@@ -590,6 +625,9 @@ fn tags_number(stream: &StreamInfo, keys: &[&str]) -> Option<u64> {
 
 fn ff_kind(stream: &Value) -> StreamKind {
     match stream.get("codec_type").and_then(Value::as_str) {
+        Some("video") if stream["disposition"]["attached_pic"].as_u64() == Some(1) => {
+            StreamKind::Attachment
+        }
         Some("video") => StreamKind::Video,
         Some("audio") => StreamKind::Audio,
         Some("subtitle") => StreamKind::Subtitle,

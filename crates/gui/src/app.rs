@@ -14,10 +14,10 @@ use eframe::egui::{self, Align, Color32, Layout, RichText};
 use serde::{Deserialize, Serialize};
 use trackcut_core::extract::{default_track_path, ExtractContainer, ExtractPlan};
 use trackcut_core::model::{format_duration, format_size, OutputContainer, StreamInfo, StreamKind};
-use trackcut_core::plan::{parse_ranges, paths_equal, validate, SplitSpec};
+use trackcut_core::plan::{parse_ranges, paths_equal, validate, OutputNames, SplitSpec};
 use trackcut_core::{
-    estimate_delay, probe, run_extract, run_mux, Error, ExecEvent, ExtraInput, ExtraTrack,
-    KeepTrack, MediaInfo, MuxPlan, OffsetEstimate, ToolPaths,
+    estimate_delay, probe, run_extract, Error, ExecEvent, ExtraInput, ExtraTrack, KeepTrack,
+    MediaInfo, MuxPlan, OffsetEstimate, ToolPaths,
 };
 
 use crate::config::{self, Settings};
@@ -903,29 +903,13 @@ impl App {
         }
     }
 
-    fn output_path_for(&self, input: &Path, container: OutputContainer) -> PathBuf {
-        let dir = self
-            .output_dir
-            .clone()
-            .unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")).to_path_buf());
-        let stem = input
-            .file_stem()
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_else(|| "output".to_string());
-        let suffix = self.suffix.trim();
-        let base = format!("{stem}{suffix}.{}", container.extension());
-        let mut candidate = dir.join(&base);
-        if !self.overwrite {
-            let mut index = 1;
-            while candidate.exists() {
-                candidate = dir.join(format!(
-                    "{stem}{suffix} ({index}).{}",
-                    container.extension()
-                ));
-                index += 1;
-            }
-        }
-        candidate
+    fn source_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.files.iter().flat_map(|entry| {
+            std::iter::once(&entry.path)
+                .chain(&entry.append)
+                .chain(&entry.chapters_file)
+                .chain(entry.extras.iter().map(|extra| &extra.info.path))
+        })
     }
 
     /// Готовит настройку нарезки из полей панели слева.
@@ -963,6 +947,11 @@ impl App {
 
     fn build_jobs(&self) -> Result<Vec<Job>, String> {
         let mut jobs = Vec::new();
+        let mut names = OutputNames::default();
+        for path in self.source_paths() {
+            names.protect(path);
+        }
+        let split = self.split_spec()?;
         for (file_index, entry) in self.files.iter().enumerate() {
             if !entry.include {
                 continue;
@@ -982,7 +971,18 @@ impl App {
             }
 
             let container = self.output_container.resolve(&entry.path);
-            let output = self.output_path_for(&entry.path, container);
+            let dir = self
+                .output_dir
+                .as_deref()
+                .or_else(|| entry.path.parent())
+                .unwrap_or(Path::new("."));
+            let output = names.reserve(
+                &entry.path,
+                dir,
+                container,
+                self.suffix.trim(),
+                self.overwrite,
+            );
             let keep = kept
                 .iter()
                 .map(|uid| KeepTrack {
@@ -1012,8 +1012,6 @@ impl App {
                 .filter(|extra| !extra.tracks.is_empty())
                 .collect();
 
-            let split = self.split_spec()?;
-
             let plan = MuxPlan {
                 input: entry.path.clone(),
                 output,
@@ -1027,7 +1025,7 @@ impl App {
                 backend: None,
                 extras,
                 chapters_file: entry.chapters_file.clone(),
-                split,
+                split: split.clone(),
                 append: entry.append.clone(),
             };
 
@@ -1090,6 +1088,7 @@ impl App {
 
         let tools = self.tools.clone();
         let lang = self.lang;
+        let protected: Vec<_> = self.source_paths().cloned().collect();
         std::thread::spawn(move || {
             let mut ok = 0usize;
             let mut failed = 0usize;
@@ -1118,9 +1117,14 @@ impl App {
 
                 let is_extract = matches!(job.op, JobOp::Extract { .. });
                 let result = match &job.op {
-                    JobOp::Mux { info, plan } => {
-                        run_mux(info, plan, &tools, cancel.clone(), forward)
-                    }
+                    JobOp::Mux { info, plan } => trackcut_core::exec::run_mux_protected(
+                        info,
+                        plan,
+                        &tools,
+                        &protected,
+                        cancel.clone(),
+                        forward,
+                    ),
                     JobOp::Extract { info, plan } => {
                         run_extract(info, plan, &tools, cancel.clone(), forward)
                     }
@@ -3774,8 +3778,7 @@ impl App {
                 if container.is_mp4_family()
                     && info.streams.iter().enumerate().any(|(uid, s)| {
                         entry.keep.get(uid).copied().unwrap_or(false)
-                            && s.kind == StreamKind::Subtitle
-                            && s.is_text_subtitle()
+                            && s.needs_mov_text()
                     })
                     && !self.mov_text
                 {

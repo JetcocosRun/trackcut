@@ -92,6 +92,8 @@ fn make_fixture(tools: &ToolPaths, dir: &Path) -> PathBuf {
             "libx264",
             "-preset",
             "ultrafast",
+            "-g",
+            "24",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -484,4 +486,154 @@ fn ignores_helpers_without_tools() {
     let dir = workdir("probe");
     let input = make_fixture(&tools, &dir);
     assert_eq!(ffprobe_stream_count(&input), 5);
+}
+
+#[test]
+fn split_checks_every_target_before_publishing_and_protects_sources() {
+    let Some(tools) = tools().filter(|tools| tools.mkvmerge.is_some()) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("source-002.mkv");
+    std::fs::rename(make_fixture(&tools, dir.path()), &input).unwrap();
+    let original = std::fs::read(&input).unwrap();
+    let info = probe::probe(&input, &tools).unwrap();
+    let mut plan = MuxPlan::keep_all(&info, dir.path().join("cut.mkv"), OutputContainer::Mkv);
+    plan.split = Some(trackcut_core::SplitSpec::by_duration(1500));
+    let first = dir.path().join("cut-001.mkv");
+    let second = dir.path().join("cut-002.mkv");
+    let unrelated = dir.path().join("cut.part-001.mkv");
+    std::fs::write(&unrelated, b"old part").unwrap();
+    std::fs::write(&second, b"existing").unwrap();
+    let execute = |plan: &MuxPlan| {
+        run_mux(
+            &info,
+            plan,
+            &tools,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+    };
+    assert!(
+        matches!(execute(&plan), Err(trackcut_core::Error::OutputExists(path)) if path == second)
+    );
+    assert!(!first.exists());
+    assert_eq!(std::fs::read(&second).unwrap(), b"existing");
+
+    plan.overwrite = true;
+    let result = execute(&plan).unwrap();
+    assert!(result.verified);
+    assert_eq!(result.output, first);
+    assert!(second.metadata().unwrap().len() > 1000);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"old part");
+
+    plan.output = dir.path().join("source.mkv");
+    assert!(matches!(
+        execute(&plan),
+        Err(trackcut_core::Error::InvalidPlan(_))
+    ));
+    assert!(!dir.path().join("source-001.mkv").exists());
+    assert_eq!(std::fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn ffmpeg_respects_individual_offsets_and_dispositions_and_preserves_part_input() {
+    let Some(mut tools) = tools() else { return };
+    tools.mkvmerge = None;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("result.part.mkv");
+    std::fs::rename(make_fixture(&tools, dir.path()), &input).unwrap();
+    let original = std::fs::read(&input).unwrap();
+    let info = probe::probe(&input, &tools).unwrap();
+    let mut plan = MuxPlan::keep_all(&info, dir.path().join("result.mkv"), OutputContainer::Mkv);
+    let ru = find_stream(&info, StreamKind::Audio, "rus");
+    let en = find_stream(&info, StreamKind::Audio, "eng");
+    plan.keep[ru].default = Some(false);
+    plan.keep[en].default = Some(true);
+    plan.keep[en].delay_ms = 500;
+    let sub = find_stream(&info, StreamKind::Subtitle, "eng");
+    plan.keep[sub].forced = Some(true);
+    let result = run_mux(
+        &info,
+        &plan,
+        &tools,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(input).unwrap(), original);
+    let output = probe::probe(&result.output, &tools).unwrap();
+    assert!(!output.streams[ru].default);
+    assert!(output.streams[en].default);
+    assert!(output.streams[sub].forced);
+    let delta = output.streams[en].delay_ms.unwrap_or(0) - output.streams[ru].delay_ms.unwrap_or(0);
+    assert!((delta - 500).abs() < 5, "сдвиг {delta} мс");
+
+    plan.keep.retain(|track| track.uid != sub);
+    assert!(matches!(
+        trackcut_core::verify_output(&result.output, &info, &plan, &tools),
+        Err(trackcut_core::Error::Verify(_))
+    ));
+}
+
+#[test]
+fn cancellation_leaves_existing_files_alone() {
+    let Some(tools) = tools() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let input = make_fixture(&tools, dir.path());
+    let info = probe::probe(&input, &tools).unwrap();
+    let plan = MuxPlan::keep_all(&info, dir.path().join("stop.mkv"), OutputContainer::Mkv);
+    let neighbors = ["stop.part.mkv", "stop.part-001.mkv", "stop.part-backup.mkv"];
+    for name in neighbors {
+        std::fs::write(dir.path().join(name), b"existing").unwrap();
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = run_mux(&info, &plan, &tools, cancel.clone(), |event| {
+        if let trackcut_core::ExecEvent::Progress(_) = event {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    assert!(matches!(result, Err(trackcut_core::Error::Cancelled)));
+    assert!(!plan.output.exists());
+    for name in neighbors {
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"existing");
+    }
+    assert!(!std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.path().is_dir()));
+}
+
+#[test]
+fn unavailable_probe_never_reports_verified_success() {
+    let Some(mut tools) = tools() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let input = make_fixture(&tools, dir.path());
+    let info = probe::probe(&input, &tools).unwrap();
+    let plan = MuxPlan::keep_all(
+        &info,
+        dir.path().join("nested/output.mkv"),
+        OutputContainer::Mkv,
+    );
+    tools.ffprobe = None;
+    tools.mkvmerge = None;
+    trackcut_core::prepare(&info, &plan, &tools).unwrap();
+    assert!(!dir.path().join("nested").exists());
+    let mut warnings = Vec::new();
+    let result = run_mux(
+        &info,
+        &plan,
+        &tools,
+        Arc::new(AtomicBool::new(false)),
+        |event| {
+            if let trackcut_core::ExecEvent::Warning(warning) = event {
+                warnings.push(warning);
+            }
+        },
+    )
+    .unwrap();
+    assert!(result.output.is_file());
+    assert!(!result.verified);
+    assert!(!warnings.is_empty());
+    assert_eq!(warnings, result.warnings);
 }

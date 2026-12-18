@@ -13,7 +13,7 @@ FFmpeg — ffmpeg.exe, ffprobe.exe
 Сборка и её исходные тексты: https://www.gyan.dev/ffmpeg/builds/
 
 ------------------------------------------------------------------
-MKVToolNix — mkvmerge.exe
+MKVToolNix — mkvmerge.exe, mkvextract.exe
 ------------------------------------------------------------------
 Версия: 103.0
 Лицензия: GNU General Public License v2 (полный текст — licenses\mkvtoolnix.txt)

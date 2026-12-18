@@ -293,10 +293,41 @@ fn envelope(bytes: &[u8]) -> Vec<f32> {
     result
 }
 
+// Энергия любого перекрытия вычисляется по двум значениям префиксной суммы.
+fn energy_prefix(signal: &[f32]) -> Vec<f64> {
+    let mut energy = Vec::with_capacity(signal.len() + 1);
+    let mut sum = 0.0;
+    energy.push(sum);
+    for &value in signal {
+        sum += f64::from(value).powi(2);
+        energy.push(sum);
+    }
+    energy
+}
+
+// Независимые суммы позволяют компилятору векторизовать длинный цикл.
+fn dot_product(a: &[f32], b: &[f32]) -> f64 {
+    let (a_blocks, a_tail) = a.as_chunks::<4>();
+    let (b_blocks, b_tail) = b.as_chunks::<4>();
+    let mut sums = [0.0; 4];
+    for (x, y) in a_blocks.iter().zip(b_blocks) {
+        for i in 0..4 {
+            sums[i] += f64::from(x[i]) * f64::from(y[i]);
+        }
+    }
+    let mut dot = sums.iter().sum::<f64>();
+    for (&x, &y) in a_tail.iter().zip(b_tail) {
+        dot += f64::from(x) * f64::from(y);
+    }
+    dot
+}
+
 /// Ищет сдвиг `d`, при котором `extra[i] ≈ main[i + d]`.
 fn best_lag(extra: &[f32], main: &[f32], max_lag: isize) -> (isize, f32) {
     let mut best = (0isize, f32::NEG_INFINITY);
     let min_overlap = extra.len() as f32 * MIN_OVERLAP;
+    let extra_prefix = energy_prefix(extra);
+    let main_prefix = energy_prefix(main);
 
     for lag in -max_lag..=max_lag {
         let (extra_start, main_start) = if lag >= 0 {
@@ -312,16 +343,12 @@ fn best_lag(extra: &[f32], main: &[f32], max_lag: isize) -> (isize, f32) {
             continue;
         }
 
-        let mut dot = 0.0f64;
-        let mut extra_energy = 0.0f64;
-        let mut main_energy = 0.0f64;
-        for index in 0..len {
-            let a = extra[extra_start + index] as f64;
-            let b = main[main_start + index] as f64;
-            dot += a * b;
-            extra_energy += a * a;
-            main_energy += b * b;
-        }
+        let dot = dot_product(
+            &extra[extra_start..extra_start + len],
+            &main[main_start..main_start + len],
+        );
+        let extra_energy = extra_prefix[extra_start + len] - extra_prefix[extra_start];
+        let main_energy = main_prefix[main_start + len] - main_prefix[main_start];
         let score = (dot / (extra_energy.sqrt() * main_energy.sqrt()).max(1e-9)) as f32;
         if score > best.1 {
             best = (lag, score);
@@ -356,6 +383,21 @@ mod tests {
                 ((state >> 33) as f32 / u32::MAX as f32) - 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn handles_unequal_lengths_and_partial_blocks() {
+        let main = noise(1003, 37);
+        let extra = &main[8..];
+        let (lag, score) = best_lag(extra, &main, 40);
+        assert_eq!(lag, 8);
+        assert!((score - 1.0).abs() < 1e-6);
+        for n in 1..12 {
+            let expected: f64 = (0..n)
+                .map(|i| f64::from(extra[i]) * f64::from(main[i]))
+                .sum();
+            assert!((dot_product(&extra[..n], &main[..n]) - expected).abs() < 1e-12);
+        }
     }
 
     #[test]

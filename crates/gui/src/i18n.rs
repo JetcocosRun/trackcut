@@ -121,4 +121,3 @@ pub fn tr(lang: Lang, text: &'static str) -> &'static str {
 pub fn tr_dyn(lang: Lang, text: &'static str) -> &'static str {
     tr(lang, text)
 }
-
