@@ -50,6 +50,9 @@ impl Acceleration {
 /// Всё, что переживает перезапуск.
 #[derive(Clone, PartialEq)]
 pub struct Settings {
+    pub presets: std::collections::BTreeMap<String, crate::app::series::Rule>,
+    pub filter: String,
+    pub sort: i8,
     pub lang: Lang,
     /// `auto` | `mkv` | `webm` | `mp4` | `mov`
     pub container: String,
@@ -76,6 +79,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            presets: Default::default(),
+            filter: String::new(),
+            sort: 0,
             lang: Lang::Ru,
             container: "auto".to_string(),
             output_dir: None,
@@ -100,13 +106,17 @@ impl Default for Settings {
 impl Settings {
     /// Читает настройки; при любой проблеме — значения по умолчанию.
     pub fn load() -> Self {
-        let mut settings = Settings::default();
         let Some(path) = config_file() else {
-            return settings;
+            return Self::default();
         };
         let Ok(text) = std::fs::read_to_string(path) else {
-            return settings;
+            return Self::default();
         };
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
         for line in text.lines() {
             let line = line.trim();
             let Some((key, value)) = line.split_once('=') else {
@@ -114,6 +124,15 @@ impl Settings {
             };
             let value = value.trim();
             match key.trim() {
+                "series" => settings.presets = serde_json::from_str(value).unwrap_or_default(),
+                "filter" => settings.filter = serde_json::from_str(value).unwrap_or_default(),
+                "sort" => {
+                    settings.sort = value
+                        .parse::<i8>()
+                        .ok()
+                        .filter(|v| (-11..=11).contains(v))
+                        .unwrap_or_default()
+                }
                 "lang" => {
                     if let Some(lang) = Lang::from_code(value) {
                         settings.lang = lang;
@@ -159,7 +178,22 @@ impl Settings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut text = String::new();
+        let temp = path.with_extension("tmp");
+        if std::fs::write(&temp, self.encode()).is_ok() {
+            let _ = std::fs::rename(&temp, &path);
+        }
+    }
+
+    fn encode(&self) -> String {
+        let mut text = format!(
+            "filter={}\nsort={}\n",
+            serde_json::to_string(&self.filter).unwrap(),
+            self.sort
+        );
+        text.push_str(&format!(
+            "series={}\n",
+            serde_json::to_string(&self.presets).unwrap()
+        ));
         text.push_str(&format!("lang={}\n", self.lang.code()));
         text.push_str(&format!("container={}\n", self.container));
         text.push_str(&format!(
@@ -189,10 +223,7 @@ impl Settings {
             text.push_str(&format!("window={x:.0},{y:.0},{width:.0},{height:.0}\n"));
         }
 
-        let temp = path.with_extension("tmp");
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, &path);
-        }
+        text
     }
 }
 
@@ -270,4 +301,20 @@ mod acceleration_tests {
         assert_eq!(D3d11va.attempts().collect::<Vec<_>>(), [D3d11va, Software]);
         assert_eq!(Software.attempts().collect::<Vec<_>>(), [Software]);
     }
+}
+
+#[test]
+fn table_settings_roundtrip() {
+    let settings = Settings {
+        presets: [("Сезон 1".to_string(), Default::default())].into(),
+        filter: " Русский = AAC \nlang=en".into(),
+        sort: -8,
+        ..Settings::default()
+    };
+    let saved = Settings::parse(&settings.encode());
+    assert_eq!(saved.presets, settings.presets);
+    assert_eq!(saved.filter, settings.filter);
+    assert_eq!(saved.sort, -8);
+    assert_eq!(saved.lang, Lang::Ru);
+    assert_eq!(Settings::parse("sort=-128").sort, 0);
 }

@@ -1,5 +1,9 @@
 mod alignment;
+mod player;
+mod project;
 mod savings;
+pub(crate) mod series;
+mod sorting;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,6 +140,8 @@ struct ExtraPick {
 /// Файл в сохранённом проекте: отметки дорожек и пришитые источники.
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
+    #[serde(default)]
+    streams: Vec<project::TrackId>,
     path: String,
     #[serde(default = "default_true")]
     include: bool,
@@ -158,6 +164,8 @@ struct ProjectFile {
 /// Дорожка из чужого файла, пришитая к файлу проекта.
 #[derive(Clone, Serialize, Deserialize)]
 struct ProjectTrackSpec {
+    #[serde(default)]
+    identity: Option<project::TrackId>,
     path: String,
     uid: usize,
     #[serde(default)]
@@ -172,6 +180,8 @@ struct Project {
     #[serde(default)]
     version: u32,
     files: Vec<ProjectFile>,
+    #[serde(default)]
+    options: Option<project::Options>,
 }
 
 fn default_true() -> bool {
@@ -179,6 +189,7 @@ fn default_true() -> bool {
 }
 
 struct FileEntry {
+    review: bool,
     path: PathBuf,
     info: Option<MediaInfo>,
     error: Option<String>,
@@ -203,6 +214,7 @@ impl FileEntry {
             path,
             info: None,
             error: None,
+            review: false,
             probing: true,
             include: true,
             keep: Vec::new(),
@@ -396,6 +408,8 @@ pub struct App {
     lang: Lang,
 
     filter: String,
+    sort: i8,
+    player: Option<player::Player>,
     workspace_tab: WorkspaceTab,
     tags_open: Option<usize>,
     extra_pick: Option<ExtraPick>,
@@ -422,6 +436,7 @@ pub struct App {
     /// Куда писались последние файлы — для кнопки «Открыть папку с результатом».
     last_outputs: Vec<PathBuf>,
     /// Проект: флаги, которые нужно применить, когда файл прочитается.
+    series: series::Editor,
     pending_restore: Vec<(PathBuf, ProjectFile)>,
     /// Установлено ли меню Проводника (None — ещё не проверяли).
     shell_menu: Option<bool>,
@@ -434,14 +449,24 @@ impl App {
         setup_style(&cc.egui_ctx, &cfg.theme);
         trackcut_core::chapters::cleanup_temp();
 
-        let tools = ToolPaths::detect();
+        let mut app = Self::with_settings(cfg, ToolPaths::detect());
+        if let Some(arg) = std::env::args().nth(1) {
+            let path = PathBuf::from(arg);
+            if path.is_file() {
+                app.open_inputs(vec![path]);
+            }
+        }
+        app
+    }
+
+    fn with_settings(cfg: Settings, tools: ToolPaths) -> Self {
         let tool_versions = tools.versions();
         let (probe_tx, probe_rx) = mpsc::channel();
         let (preview_tx, preview_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::channel();
 
         let lang = cfg.lang;
-        let mut app = Self {
+        Self {
             updater: crate::update::Updater::new(cfg.auto_update),
             tools,
             tool_versions,
@@ -462,7 +487,9 @@ impl App {
             split_minutes: cfg.split_minutes,
             split_ranges: cfg.split_ranges.clone(),
             lang,
-            filter: String::new(),
+            filter: cfg.filter.clone(),
+            sort: cfg.sort,
+            player: None,
             workspace_tab: WorkspaceTab::Tracks,
             tags_open: None,
             extra_pick: None,
@@ -481,18 +508,10 @@ impl App {
             cfg,
             cfg_checked_at: 0.0,
             last_outputs: Vec::new(),
+            series: series::Editor::default(),
             pending_restore: Vec::new(),
             shell_menu: None,
-        };
-
-        if let Some(arg) = std::env::args().nth(1) {
-            let path = PathBuf::from(arg);
-            if path.is_file() {
-                app.add_paths(vec![path]);
-            }
         }
-
-        app
     }
 
     fn is_busy(&self) -> bool {
@@ -501,6 +520,7 @@ impl App {
 
     fn can_mux(&self) -> bool {
         !self.is_busy()
+            && self.probe_pending == 0
             && self.tools.ffmpeg.is_some()
             && self.tools.ffprobe.is_some()
             && self.files.iter().any(|file| {
@@ -585,7 +605,11 @@ impl App {
                     tracks,
                     result,
                 } => {
+                    self.probe_pending = self.probe_pending.saturating_sub(1);
                     self.apply_project_extra(file_index, &path, tracks, result);
+                    if self.probe_pending == 0 {
+                        self.status = tr(self.lang, "Метаданные загружены").into();
+                    }
                     continue;
                 }
                 ProbeMsg::Done(id, result) => (id, result),
@@ -634,18 +658,21 @@ impl App {
                         .position(|(target, _)| paths_equal(target, &path))
                     {
                         let (_, file) = self.pending_restore.remove(pos);
-                        entry.include = file.include;
-                        if file.keep.len() == entry.keep.len() {
-                            entry.keep = file.keep;
-                        }
-                        if file.default_flag.len() == entry.default_flag.len() {
-                            entry.default_flag = file.default_flag;
-                        }
-                        if file.forced_flag.len() == entry.forced_flag.len() {
-                            entry.forced_flag = file.forced_flag;
-                        }
-                        if file.keep_delay.len() == entry.keep_delay.len() {
-                            entry.keep_delay = file.keep_delay;
+                        entry.review = !file.matches(entry);
+                        entry.include = file.include && !entry.review;
+                        if !entry.review {
+                            if file.keep.len() == entry.keep.len() {
+                                entry.keep = file.keep;
+                            }
+                            if file.default_flag.len() == entry.default_flag.len() {
+                                entry.default_flag = file.default_flag;
+                            }
+                            if file.forced_flag.len() == entry.forced_flag.len() {
+                                entry.forced_flag = file.forced_flag;
+                            }
+                            if file.keep_delay.len() == entry.keep_delay.len() {
+                                entry.keep_delay = file.keep_delay;
+                            }
                         }
                         if let Some(text) = file.chapters_file {
                             let chapters = PathBuf::from(&text);
@@ -688,18 +715,21 @@ impl App {
                                 None => grouped.push((extra_path, vec![spec])),
                             }
                         }
-                        for (extra_path, tracks) in grouped {
+                        if !grouped.is_empty() {
+                            self.probe_pending += grouped.len();
                             let tx = self.probe_tx.clone();
                             let tools = self.tools.clone();
                             std::thread::spawn(move || {
-                                let result = probe::probe(&extra_path, &tools)
-                                    .map_err(|err| err.to_string());
-                                let _ = tx.send(ProbeMsg::ProjectExtra {
-                                    file_index: id,
-                                    path: extra_path,
-                                    tracks,
-                                    result,
-                                });
+                                for (extra_path, tracks) in grouped {
+                                    let result = probe::probe(&extra_path, &tools)
+                                        .map_err(|err| err.to_string());
+                                    let _ = tx.send(ProbeMsg::ProjectExtra {
+                                        file_index: id,
+                                        path: extra_path,
+                                        tracks,
+                                        result,
+                                    });
+                                }
                             });
                         }
                     }
@@ -709,6 +739,8 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    self.pending_restore
+                        .retain(|(path, _)| !paths_equal(path, &entry.path));
                     entry.error = Some(err);
                 }
             }
@@ -2334,7 +2366,17 @@ fn total_kept_bytes(entry: &FileEntry) -> u64 {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_channels(ctx);
-        self.handle_input(ctx);
+        if let Some(player) = &mut self.player {
+            if !player.show(ctx, self.lang) {
+                self.player = None;
+                ctx.request_repaint();
+            }
+            self.save_settings_if_changed(ctx);
+            return;
+        }
+        if !self.series.open {
+            self.handle_input(ctx);
+        }
         let busy = self.is_busy()
             || self.probe_pending != 0
             || self.preview.token.is_some()
@@ -2358,6 +2400,7 @@ impl eframe::App for App {
         self.show_tags(ctx);
         self.show_extra_picker(ctx);
         self.show_drop_overlay(ctx);
+        self.show_series(ctx);
         self.save_settings_if_changed(ctx);
     }
 }
@@ -2366,6 +2409,9 @@ impl App {
     /// Снимок настроек для записи в `ui.ini`.
     fn settings(&self, window: Option<(f32, f32, f32, f32)>) -> Settings {
         Settings {
+            presets: self.cfg.presets.clone(),
+            filter: self.filter.clone(),
+            sort: self.sort,
             lang: self.lang,
             container: container_code(self.output_container).to_string(),
             output_dir: self.output_dir.clone(),
@@ -2483,6 +2529,10 @@ impl App {
         result: Result<MediaInfo, String>,
     ) {
         let Ok(info) = result else {
+            if let Some(entry) = self.files.get_mut(file_index) {
+                entry.include = false;
+                entry.review = true;
+            }
             self.log.push(format!(
                 "  ! {}: {}",
                 tr(self.lang, "Внешняя дорожка убрана"),
@@ -2502,7 +2552,13 @@ impl App {
         }
         let mut tracks = Vec::new();
         for spec in specs {
-            if info.streams.get(spec.uid).is_none() {
+            if info.streams.get(spec.uid).is_none_or(|stream| {
+                spec.identity
+                    .as_ref()
+                    .is_some_and(|stored| *stored != project::TrackId::from(stream))
+            }) {
+                entry.include = false;
+                entry.review = true;
                 continue;
             }
             tracks.push(ExtraTrackUi {
@@ -2513,124 +2569,15 @@ impl App {
                 sync_note: None,
             });
         }
-        entry.extras.push(ExtraSource { info, tracks });
-    }
-
-    /// Сохраняет список файлов с отметками в `.trackcut` (JSON).
-    fn save_project(&mut self) {
-        if self.is_busy() {
-            return;
+        if !tracks.is_empty() {
+            entry.extras.push(ExtraSource { info, tracks });
         }
-        let files: Vec<ProjectFile> = self
-            .files
-            .iter()
-            .map(|entry| {
-                let mut extras = Vec::new();
-                for extra in &entry.extras {
-                    for track in &extra.tracks {
-                        extras.push(ProjectTrackSpec {
-                            path: extra.info.path.display().to_string(),
-                            uid: track.uid,
-                            delay_ms: track.delay_ms,
-                            default: track.default,
-                        });
-                    }
-                }
-                ProjectFile {
-                    path: entry.path.display().to_string(),
-                    include: entry.include,
-                    keep: entry.keep.clone(),
-                    default_flag: entry.default_flag.clone(),
-                    forced_flag: entry.forced_flag.clone(),
-                    keep_delay: entry.keep_delay.clone(),
-                    extras,
-                    chapters_file: entry
-                        .chapters_file
-                        .as_ref()
-                        .map(|path| path.display().to_string()),
-                    append: entry
-                        .append
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect(),
-                }
-            })
-            .collect();
-        let project = Project { version: 1, files };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr(self.lang, "Проект TrackCut"), &["trackcut", "json"])
-            .set_file_name("project.trackcut")
-            .save_file()
-        else {
-            return;
-        };
-        let text = match serde_json::to_string_pretty(&project) {
-            Ok(text) => text,
-            Err(err) => {
-                self.status = format!("{}: {err}", tr(self.lang, "Не удалось сохранить проект"));
-                return;
-            }
-        };
-        self.status = match std::fs::write(&path, text) {
-            Ok(()) => format!("{}: {}", tr(self.lang, "Проект сохранён"), path.display()),
-            Err(err) => format!("{}: {err}", tr(self.lang, "Не удалось сохранить проект")),
-        };
-    }
-
-    /// Загружает проект: файлы добавляются заново, отметки применяются после чтения метаданных.
-    fn open_project(&mut self) {
-        if self.is_busy() {
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr(self.lang, "Проект TrackCut"), &["trackcut", "json"])
-            .pick_file()
-        else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.status = format!("{}: {err}", tr(self.lang, "Не удалось открыть проект"));
-                return;
-            }
-        };
-        let project: Project = match serde_json::from_str(&text) {
-            Ok(project) => project,
-            Err(err) => {
-                self.status = format!("{}: {err}", tr(self.lang, "Не удалось открыть проект"));
-                return;
-            }
-        };
-        if project.files.is_empty() {
-            self.status = tr(self.lang, "В проекте нет файлов").to_string();
-            return;
-        }
-
-        self.files.clear();
-        self.selected = 0;
-        self.extra_pick = None;
-        self.pending_restore.clear();
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for file in project.files {
-            let path = PathBuf::from(&file.path);
-            if !path.is_file() {
-                continue;
-            }
-            if paths.iter().any(|other| paths_equal(other, &path)) {
-                continue;
-            }
-            paths.push(path.clone());
-            self.pending_restore.push((path, file));
-        }
-        let count = paths.len();
-        self.add_paths(paths);
-        self.status = format!("{} {count}", tr(self.lang, "Проект открыт — файлов:"));
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        #[cfg(not(test))]
         self.settings(self.cfg.window).save();
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -2646,6 +2593,14 @@ impl Drop for App {
 
 impl App {
     fn handle_input(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.save_project();
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::O)) {
+            self.open_project();
+            return;
+        }
         let open = ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O));
         if open && !self.is_busy() {
             self.pick_files();
@@ -2674,7 +2629,7 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() && !self.is_busy() {
-            self.add_paths(dropped);
+            self.open_inputs(dropped);
         }
     }
 
@@ -2688,7 +2643,8 @@ impl App {
                 for (i, h) in [3., 7., 5., 9., 3.].into_iter().enumerate() {
                     let p = logo.center() + egui::vec2((i as f32 - 2.) * 4., 0.);
                     let d = egui::vec2(0., h);
-                    ui.painter().line_segment([p - d, p + d], (2., Color32::WHITE));
+                    ui.painter()
+                        .line_segment([p - d, p + d], (2., Color32::WHITE));
                 }
                 ui.label(
                     RichText::new("TrackCut")
@@ -2697,20 +2653,14 @@ impl App {
                         .color(ui.visuals().strong_text_color()),
                 );
                 ui.add_space(12.0);
-                ui.label(
-                    RichText::new(tr(self.lang, "Язык"))
-                        .small()
-                        .color(MUTED),
-                );
+                ui.label(RichText::new(tr(self.lang, "Язык")).small().color(MUTED));
                 let current = self.lang;
                 egui::ComboBox::from_id_salt("lang")
                     .selected_text(current.label())
                     .width(120.0)
                     .show_ui(ui, |ui| {
                         for lang in Lang::all() {
-                            if ui
-                                .selectable_label(current == lang, lang.label())
-                                .clicked()
+                            if ui.selectable_label(current == lang, lang.label()).clicked()
                                 && current != lang
                             {
                                 self.lang = lang;
@@ -2723,15 +2673,21 @@ impl App {
                             !self.is_busy(),
                             egui::Button::new(
                                 RichText::new(format!("＋ {}", tr(lang, "Добавить файлы")))
-                                    .strong().color(Color32::WHITE),
-                            ).fill(PRIMARY).min_size(egui::vec2(0., 31.)),
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(PRIMARY)
+                            .min_size(egui::vec2(0., 31.)),
                         )
                         .clicked()
                     {
                         self.pick_files();
                     }
                     if ui
-                        .add_enabled(!self.is_busy(), egui::Button::new(tr(lang, "Очистить")))
+                        .add_enabled(
+                            !self.is_busy() && self.probe_pending == 0,
+                            egui::Button::new(tr(lang, "Очистить")),
+                        )
                         .clicked()
                     {
                         self.files.clear();
@@ -2825,9 +2781,16 @@ impl App {
                     });
                 });
 
+                self.project_buttons(ui);
+                if ui.add_enabled(
+                    self.project_ready() && !self.files.is_empty(),
+                    egui::Button::new(tr(self.lang, "Пресеты сериалов…"))
+                ).clicked() {
+                    self.series.open = true;
+                }
                 let mut remove: Option<usize> = None;
                 let mut select: Option<usize> = None;
-                let busy = self.is_busy();
+                let busy = self.is_busy() || self.probe_pending != 0;
                 let selected_index = self.selected;
                 egui::ScrollArea::vertical()
                     .id_salt("files")
@@ -2847,7 +2810,7 @@ impl App {
                                 let is_selected = index == selected_index;
                                 let label = if entry.probing {
                                     format!("{short}  …")
-                                } else if entry.error.is_some() {
+                                } else if entry.error.is_some() || entry.review {
                                     format!("{short}  ⚠")
                                 } else if entry.result.is_some() {
                                     format!("{short}  ✔")
@@ -3109,14 +3072,7 @@ impl App {
                         tr(self.lang, "Уведомлять о завершении сборки"),
                     );
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr(self.lang, "Сохранить проект…")).clicked() {
-                            self.save_project();
-                        }
-                        if ui.button(tr(self.lang, "Открыть проект…")).clicked() {
-                            self.open_project();
-                        }
-                    });
+                    self.project_buttons(ui);
                     if cfg!(windows) {
                         use config::Acceleration;
                         ui.label(tr(self.lang, "Декодирование видео в предпросмотре"));
@@ -3244,6 +3200,9 @@ impl App {
                     }
                 });
 
+                if entry.review {
+                    ui.colored_label(ORANGE, tr(self.lang, "Состав дорожек изменился. Проверьте выбор."));
+                }
                 if let Some(error) = &entry.error {
                     ui.add_space(8.0);
                     ui.colored_label(
@@ -3292,6 +3251,14 @@ impl App {
 
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
+                    if info.streams.iter().any(|s| s.kind == StreamKind::Video && s.ff_index.is_some())
+                        && ui.add_enabled(self.sync_window.is_none(),
+                            egui::Button::new(format!("▶ {}", tr(self.lang, "Плеер")))).clicked()
+                    {
+                        self.preview.stop();
+                        self.player = Some(player::Player::new(info, &self.tools, self.cfg.acceleration, self.lang));
+                        ui.ctx().request_repaint();
+                    }
                     for (tab, label, count) in [
                         (WorkspaceTab::Tracks, "Дорожки", info.streams.len()),
                         (WorkspaceTab::Chapters, "Главы", info.chapters.len()),
@@ -3633,6 +3600,9 @@ impl App {
                                     .hint_text(tr(self.lang, "Фильтр: язык, название, кодек…"))
                                     .desired_width(185.0),
                             );
+                            if !self.filter.is_empty() && ui.small_button("×").clicked() {
+                                self.filter.clear();
+                            }
                             ui.separator();
                             if ui.button(tr(self.lang, "Видео + лучшая аудио")).clicked() {
                                 preset_action = Some(Preset::BestAudio);
@@ -3654,7 +3624,7 @@ impl App {
                             }
                         });
 
-                        let filter = self.filter.trim().to_ascii_lowercase();
+                        let filter = self.filter.trim().to_lowercase();
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             let table_height = (ui.available_height() - 30.).max(70.);
                             let column_gap = ((ui.available_width() - 1070.) / 12.).clamp(8., 68.);
@@ -3669,15 +3639,9 @@ impl App {
                                         .min_row_height(30.0)
                                         .spacing([column_gap, 5.0])
                                         .show(ui, |ui| {
-                                            for header in [
-                                                "", tr(self.lang, "Тип"), "№", tr(self.lang, "Кодек"), tr(self.lang, "Язык дорожки"), tr(self.lang, "Название"),
-                                                tr(self.lang, "Параметры"), tr(self.lang, "Размер"), tr(self.lang, "По умолч."), tr(self.lang, "Принуд."), tr(self.lang, "Файл"), "", "",
-                                            ] {
-                                                ui.label(RichText::new(header).strong().small());
-                                            }
-                                            ui.end_row();
-
-                                            for (uid, stream) in info.streams.iter().enumerate() {
+                                            sorting::headers(ui, self.lang, &mut self.sort);
+                                            for uid in sorting::order(info, [&entry.keep, &entry.default_flag, &entry.forced_flag], self.lang, self.sort) {
+                                                let stream = &info.streams[uid];
                                                 let haystack = format!(
                                                     "{} {} {} {}",
                                                     stream_name(self.lang, stream),
@@ -3685,7 +3649,7 @@ impl App {
                                                     stream.codec_display(),
                                                     kind_label(self.lang, stream.kind)
                                                 )
-                                                .to_ascii_lowercase();
+                                                .to_lowercase();
                                                 if !filter.is_empty() && !haystack.contains(&filter) {
                                                     continue;
                                                 }
@@ -4035,37 +3999,71 @@ impl App {
             }
 
             ui.add_space(4.0);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-                let enabled = self.can_mux();
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new(
-                            RichText::new(format!("▶  {}", tr(self.lang, "Собрать"))).strong().color(Color32::WHITE),
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 36.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let enabled = self.can_mux();
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                RichText::new(format!("▶  {}", tr(self.lang, "Собрать")))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(PRIMARY)
+                            .min_size(egui::vec2(144.0, 36.0)),
                         )
-                        .fill(PRIMARY)
-                        .min_size(egui::vec2(144.0, 36.0)),
-                    )
-                    .clicked()
-                {
-                    self.start_mux();
-                }
-                if self.is_busy() && ui.button(tr(self.lang, "Остановить")).clicked() {
-                    self.request_cancel();
-                }
-
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some((entry, info)) = self.files.get(self.selected).and_then(|e| Some((e, e.info.as_ref()?))) {
-                        let kept = entry.kept_count();
-                        let total = info.streams.iter().filter(|s| s.kind.is_selectable()).count();
-                        ui.label(RichText::new(format!("{} {kept} {} {total}", tr(self.lang, "Оставлено"), tr(self.lang, "из")))
-                            .color(if kept == 0 { RED } else { ui.visuals().strong_text_color() }));
-                        if kept > 0 {
-                            savings::show(ui, self.lang, savings::estimate(entry, self.output_container, self.keep_attachments, self.split));
-                        }
+                        .clicked()
+                    {
+                        self.start_mux();
                     }
-                });
-            });
+                    if self.is_busy() && ui.button(tr(self.lang, "Остановить")).clicked()
+                    {
+                        self.request_cancel();
+                    }
+
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some((entry, info)) = self
+                            .files
+                            .get(self.selected)
+                            .and_then(|e| Some((e, e.info.as_ref()?)))
+                        {
+                            let kept = entry.kept_count();
+                            let total = info
+                                .streams
+                                .iter()
+                                .filter(|s| s.kind.is_selectable())
+                                .count();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {kept} {} {total}",
+                                    tr(self.lang, "Оставлено"),
+                                    tr(self.lang, "из")
+                                ))
+                                .color(if kept == 0 {
+                                    RED
+                                } else {
+                                    ui.visuals().strong_text_color()
+                                }),
+                            );
+                            if kept > 0 {
+                                savings::show(
+                                    ui,
+                                    self.lang,
+                                    savings::estimate(
+                                        entry,
+                                        self.output_container,
+                                        self.keep_attachments,
+                                        self.split,
+                                    ),
+                                );
+                            }
+                        }
+                    });
+                },
+            );
             savings::queue(self, ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(self.status.clone()).color(MUTED).small());
@@ -4683,9 +4681,15 @@ fn setup_style(ctx: &egui::Context, theme: &str) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);

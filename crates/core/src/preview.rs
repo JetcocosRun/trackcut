@@ -137,7 +137,14 @@ impl VideoDecoder {
         match self {
             // Bound the decoder's surface pool on many-core machines. Preview
             // only needs to scale to 640/720 px before returning frames.
-            Self::D3d11va => &["-hwaccel", "d3d11va", "-threads", "10", "-filter_threads", "4"],
+            Self::D3d11va => &[
+                "-hwaccel",
+                "d3d11va",
+                "-threads",
+                "10",
+                "-filter_threads",
+                "4",
+            ],
             Self::Cpu => &[],
         }
     }

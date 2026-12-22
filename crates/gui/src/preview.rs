@@ -9,7 +9,7 @@ use trackcut_core::{MediaInfo, ToolPaths};
 
 /// Запускает консольную утилиту без мелькающего окна терминала.
 #[cfg(windows)]
-fn hidden_command(program: PathBuf) -> std::process::Command {
+pub(crate) fn hidden_command(program: PathBuf) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new(program);
@@ -18,7 +18,7 @@ fn hidden_command(program: PathBuf) -> std::process::Command {
 }
 
 #[cfg(not(windows))]
-fn hidden_command(program: PathBuf) -> std::process::Command {
+pub(crate) fn hidden_command(program: PathBuf) -> std::process::Command {
     std::process::Command::new(program)
 }
 
