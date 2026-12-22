@@ -1,6 +1,8 @@
 //! Français.
 
 lang_table! {
+    "Декодирование видео в предпросмотре" => "Décodage de l’aperçu vidéo",
+    "Авто включает GPU для воспроизведения 4K и выше. При ошибке запуска используется CPU." => "Auto utilise le GPU pour la lecture à partir de 4K. En cas d’échec au démarrage, le CPU prend le relais.",
     "Оценка размера недоступна" => "Estimation indisponible",
     "Исключено дорожек" => "Pistes exclues",
     "Без перекодирования" => "Sans réencodage",

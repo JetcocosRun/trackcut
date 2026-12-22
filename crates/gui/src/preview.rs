@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
-use trackcut_core::preview::{extract_preview, preview_start_ms};
+use trackcut_core::preview::{extract_preview, preview_start_ms, VideoDecoder};
 use trackcut_core::{MediaInfo, ToolPaths};
 
 /// Запускает консольную утилиту без мелькающего окна терминала.
@@ -112,7 +112,9 @@ pub struct FrameMsg {
     pub result: Result<(Vec<u8>, u32, u32), String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn request_frame(
+    decoder: VideoDecoder,
     tools: ToolPaths,
     input: PathBuf,
     ff_index: usize,
@@ -122,8 +124,10 @@ pub fn request_frame(
     tx: Sender<FrameMsg>,
 ) {
     std::thread::spawn(move || {
-        let result = trackcut_core::preview::extract_frame(&tools, &input, ff_index, at_ms, width)
-            .map_err(|err| err.to_string());
+        let result = trackcut_core::preview::extract_frame_with_decoder(
+            &tools, &input, ff_index, at_ms, width, decoder,
+        )
+        .map_err(|err| err.to_string());
         let _ = tx.send(FrameMsg { token, result });
     });
 }
@@ -140,6 +144,7 @@ pub struct VideoFrame {
 /// `-re` держит реальный темп, чтобы картинка не улетала вперёд звука.
 #[allow(clippy::too_many_arguments)]
 pub fn start_video_segment(
+    preferred: VideoDecoder,
     tools: ToolPaths,
     input: PathBuf,
     ff_index: usize,
@@ -163,54 +168,61 @@ pub fn start_video_segment(
             return;
         }
 
-        let Ok(mut child) = hidden_command(ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
-            .arg("-re")
-            .arg("-ss")
-            .arg(format!("{:.3}", at_ms as f64 / 1000.0))
-            .arg("-i")
-            .arg(&input)
-            .arg("-map")
-            .arg(format!("0:{ff_index}"))
-            .args(["-an", "-sn", "-dn"])
-            .arg("-t")
-            .arg(format!("{seconds:.2}"))
-            .arg("-vf")
-            .arg(format!("scale={width}:{height},fps=24"))
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            return;
-        };
-
-        let frame_len = (width * height * 4) as usize;
-        let mut buffer = vec![0u8; frame_len];
-        while !flag.load(Ordering::Relaxed) {
-            if std::io::Read::read_exact(&mut stdout, &mut buffer).is_err() {
-                break;
+        for decoder in preferred.attempts() {
+            if flag.load(Ordering::Relaxed) {
+                return;
             }
-            let frame = std::mem::replace(&mut buffer, vec![0u8; frame_len]);
-            if tx
-                .send(VideoFrame {
-                    token,
-                    rgba: frame,
-                    width,
-                    height,
-                })
-                .is_err()
-            {
+            let Ok(mut child) = hidden_command(ffmpeg.clone())
+                .args(decoder.input_args())
+                .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
+                .arg("-re")
+                .arg("-ss")
+                .arg(format!("{:.3}", at_ms as f64 / 1000.0))
+                .arg("-i")
+                .arg(&input)
+                .arg("-map")
+                .arg(format!("0:{ff_index}"))
+                .args(["-an", "-sn", "-dn"])
+                .arg("-t")
+                .arg(format!("{seconds:.2}"))
+                .arg("-vf")
+                .arg(format!("scale={width}:{height},fps=24"))
+                .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            let mut sent = false;
+            if let Some(mut stdout) = child.stdout.take() {
+                let frame_len = (width * height * 4) as usize;
+                while !flag.load(Ordering::Relaxed) {
+                    let mut rgba = vec![0u8; frame_len];
+                    if std::io::Read::read_exact(&mut stdout, &mut rgba).is_err() {
+                        break;
+                    }
+                    sent = true;
+                    if tx
+                        .send(VideoFrame {
+                            token,
+                            rgba,
+                            width,
+                            height,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            // Never replay a partially delivered segment out of sync with its audio.
+            if sent {
                 break;
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
     });
 
     stop
@@ -312,4 +324,44 @@ pub fn start_pair_preview(
     });
 
     stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_preference_delivers_segment_even_without_d3d11va() {
+        let tools = ToolPaths::detect();
+        if tools.ffmpeg.is_none() {
+            return;
+        }
+        let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo/sample.mkv");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _stop = start_video_segment(
+            VideoDecoder::D3d11va,
+            tools,
+            input,
+            0,
+            500,
+            160,
+            90,
+            0.5,
+            101,
+            tx,
+        );
+        let mut count = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(v) => {
+                    assert_eq!(v.token, 101);
+                    assert_eq!(v.rgba.len(), 160 * 90 * 4);
+                    count += 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(count, 12);
+    }
 }

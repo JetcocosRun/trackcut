@@ -1,12 +1,12 @@
 ﻿; TrackCut — установщик для Inno Setup 6.
 ; Обычно запускается из pack.ps1, вручную:
-;   ISCC.exe /DMyAppVersion=0.2.0 /DStageDir="<путь>\dist\TrackCut-0.2.0" installer\TrackCut.iss
+;   ISCC.exe /DMyAppVersion=0.2.1 /DStageDir="<путь>\dist\TrackCut-0.2.1" installer\TrackCut.iss
 ;
 ; Установка идёт в профиль пользователя (%LOCALAPPDATA%\Programs\TrackCut),
 ; права администратора не нужны. Настройки программы остаются в %APPDATA%\TrackCut.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #ifndef MyOutputName

@@ -65,6 +65,7 @@ cd ffmpeg-9.1
   --extra-cflags="-I$prefix/include" \
   --extra-ldflags="-L$prefix/lib" \
   --disable-autodetect \
+  --enable-d3d11va \
   --enable-w32threads \
   --disable-encoders \
   --enable-encoder=rawvideo,pcm_s16le,movtext,aac,libx264,flac,ac3,srt,ass \
@@ -123,6 +124,9 @@ make -j"$1" EXTRALIBS=-liconv ffmpeg.exe ffprobe.exe
         $version = & "$bin\$program.exe" -version
         $version | Select-Object -First 1
         if ($LASTEXITCODE) { throw "Cannot start $program" }
+    }
+    if ((& "$bin\ffmpeg.exe" -hide_banner -hwaccels) -notcontains 'd3d11va') {
+        throw 'Missing D3D11VA support in Lite'
     }
 } finally {
     $env:FFMINGW = $previousMinGW

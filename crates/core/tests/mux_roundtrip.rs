@@ -650,6 +650,22 @@ fn previews_render_video_and_mix_delayed_audio() {
     let dir = tempfile::tempdir().unwrap();
     let input = make_fixture(&tools, dir.path());
     let (pixels, width, height) = extract_frame(&tools, &input, 0, 750, 160).unwrap();
+    let (gpu_pixels, gw, gh) = trackcut_core::preview::extract_frame_with_decoder(
+        &tools,
+        &input,
+        0,
+        750,
+        160,
+        trackcut_core::preview::VideoDecoder::D3d11va,
+    )
+    .unwrap();
+    assert_eq!((gw, gh, gpu_pixels.len()), (width, height, pixels.len()));
+    let difference = pixels
+        .iter()
+        .zip(&gpu_pixels)
+        .map(|(a, b)| a.abs_diff(*b) as usize)
+        .sum::<usize>();
+    assert!(difference < pixels.len() * 4);
     assert_eq!((width, height), (160, 120));
     assert_eq!(pixels.len(), 160 * 120 * 4);
     assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] != p[1]));

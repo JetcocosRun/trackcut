@@ -1363,6 +1363,9 @@ impl App {
         window.frame_pending = true;
         window.frame_for = Some(window.time_ms);
         request_frame(
+            self.cfg
+                .acceleration
+                .decoder(video.and_then(|s| s.resolution), false),
             self.tools.clone(),
             info.path.clone(),
             ff_index,
@@ -1472,16 +1475,22 @@ impl App {
                         (scaled.max(2) / 2) * 2
                     })
                     .unwrap_or(360);
-                (stream.ff_index, width, height)
+                (
+                    stream.ff_index,
+                    width,
+                    height,
+                    self.cfg.acceleration.decoder(stream.resolution, true),
+                )
             });
 
         let mut video_stop = None;
         let mut video_rx = None;
         let mut video_token = 0;
-        if let Some((Some(ff_index), width, height)) = video {
+        if let Some((Some(ff_index), width, height, decoder)) = video {
             let (tx, rx) = mpsc::channel();
             video_token = token.wrapping_add(1);
             video_stop = Some(start_video_segment(
+                decoder,
                 self.tools.clone(),
                 main_path,
                 ff_index,
@@ -2371,6 +2380,7 @@ impl App {
             split_ranges: self.split_ranges.clone(),
             theme: self.cfg.theme.clone(),
             notify: self.cfg.notify,
+            acceleration: self.cfg.acceleration,
             auto_update: self.cfg.auto_update,
             window: window.or(self.cfg.window),
         }
@@ -3108,6 +3118,14 @@ impl App {
                         }
                     });
                     if cfg!(windows) {
+                        use config::Acceleration;
+                        ui.label(tr(self.lang, "Декодирование видео в предпросмотре"));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Auto, tr(self.lang, "Авто"));
+                            ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Gpu, "GPU · D3D11VA");
+                            ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Cpu, "CPU");
+                        });
+                        ui.small(tr(self.lang, "Авто включает GPU для воспроизведения 4K и выше. При ошибке запуска используется CPU."));
                         self.updater.settings(ui, self.lang, &mut self.cfg.auto_update);
                     }
                     let installed = *self.shell_menu.get_or_insert_with(shell_menu_installed);

@@ -121,16 +121,65 @@ pub fn preview_start_ms(duration_ms: Option<u64>) -> u64 {
     }
 }
 
-/// Достаёт один кадр видео как RGBA заданной ширины (высота — по пропорциям).
-///
-/// Кадр берётся по ближайшему ключевому кадру до указанной позиции: так он
-/// появляется за доли секунды даже в 15-гигабайтном файле.
+/// The GPU path only decodes video. Both paths produce ordinary RGBA frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoDecoder {
+    Cpu,
+    D3d11va,
+}
+
+impl VideoDecoder {
+    pub fn attempts(self) -> impl Iterator<Item = Self> {
+        std::iter::once(self).chain((self == Self::D3d11va).then_some(Self::Cpu))
+    }
+
+    pub fn input_args(self) -> &'static [&'static str] {
+        match self {
+            // Bound the decoder's surface pool on many-core machines. Preview
+            // only needs to scale to 640/720 px before returning frames.
+            Self::D3d11va => &["-hwaccel", "d3d11va", "-threads", "10", "-filter_threads", "4"],
+            Self::Cpu => &[],
+        }
+    }
+}
+
+/// Извлекает кадр в RGBA программным декодером.
 pub fn extract_frame(
     tools: &ToolPaths,
     input: &Path,
     ff_index: usize,
     at_ms: u64,
     width: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    extract_frame_with_decoder(tools, input, ff_index, at_ms, width, VideoDecoder::Cpu)
+}
+
+/// Повторяем запрос на CPU, если драйвер или кодек не поддерживают D3D11VA.
+pub fn extract_frame_with_decoder(
+    tools: &ToolPaths,
+    input: &Path,
+    ff_index: usize,
+    at_ms: u64,
+    width: u32,
+    preferred: VideoDecoder,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let result = decode_frame(tools, input, ff_index, at_ms, width, preferred);
+    match (preferred, result) {
+        (VideoDecoder::D3d11va, Err(err)) => {
+            tracing::debug!("D3D11VA: {err}, retrying on CPU");
+            decode_frame(tools, input, ff_index, at_ms, width, VideoDecoder::Cpu)
+        }
+        (_, result) => result,
+    }
+}
+
+fn decode_frame(
+    tools: &ToolPaths,
+    input: &Path,
+    ff_index: usize,
+    at_ms: u64,
+    width: u32,
+    decoder: VideoDecoder,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let ffmpeg = tools.ffmpeg()?;
     let seconds = at_ms as f64 / 1000.0;
@@ -140,6 +189,7 @@ pub fn extract_frame(
         .arg("-nostdin")
         .arg("-loglevel")
         .arg("error")
+        .args(decoder.input_args())
         .arg("-ss")
         .arg(format!("{seconds:.3}"))
         .arg("-i")

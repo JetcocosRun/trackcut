@@ -10,6 +10,43 @@ use crate::i18n::Lang;
 
 const FILE_NAME: &str = "ui.ini";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Acceleration {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl Acceleration {
+    pub fn decoder(
+        self,
+        resolution: Option<(u32, u32)>,
+        playing: bool,
+    ) -> trackcut_core::preview::VideoDecoder {
+        use trackcut_core::preview::VideoDecoder;
+        let large = resolution.is_some_and(|(w, h)| w.max(h) >= 3840 || w.min(h) >= 2160);
+        if cfg!(windows) && (self == Self::Gpu || (self == Self::Auto && playing && large)) {
+            VideoDecoder::D3d11va
+        } else {
+            VideoDecoder::Cpu
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+    fn parse(code: &str) -> Self {
+        match code {
+            "gpu" => Self::Gpu,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Всё, что переживает перезапуск.
 #[derive(Clone, PartialEq)]
 pub struct Settings {
@@ -30,6 +67,7 @@ pub struct Settings {
     /// `dark` | `light` | `system`
     pub theme: String,
     pub notify: bool,
+    pub acceleration: Acceleration,
     pub auto_update: bool,
     /// Позиция и размер окна: x, y, ширина, высота.
     pub window: Option<(f32, f32, f32, f32)>,
@@ -52,6 +90,7 @@ impl Default for Settings {
             split_ranges: String::new(),
             theme: "dark".to_string(),
             notify: true,
+            acceleration: Acceleration::Auto,
             auto_update: true,
             window: None,
         }
@@ -102,6 +141,7 @@ impl Settings {
                 }
                 "split_ranges" => settings.split_ranges = value.to_string(),
                 "theme" => settings.theme = value.to_string(),
+                "acceleration" => settings.acceleration = Acceleration::parse(value),
                 "auto_update" => settings.auto_update = flag(value),
                 "notify" => settings.notify = flag(value),
                 "window" => settings.window = parse_window(value),
@@ -142,6 +182,7 @@ impl Settings {
         text.push_str(&format!("split_minutes={:.1}\n", self.split_minutes));
         text.push_str(&format!("split_ranges={}\n", self.split_ranges));
         text.push_str(&format!("theme={}\n", self.theme));
+        text.push_str(&format!("acceleration={}\n", self.acceleration.code()));
         text.push_str(&format!("auto_update={}\n", number(self.auto_update)));
         text.push_str(&format!("notify={}\n", number(self.notify)));
         if let Some((x, y, width, height)) = self.window {
@@ -205,4 +246,28 @@ fn parse_window(value: &str) -> Option<(f32, f32, f32, f32)> {
         return None;
     }
     Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+#[cfg(test)]
+mod acceleration_tests {
+    use super::Acceleration;
+    use super::Acceleration::*;
+    use trackcut_core::preview::VideoDecoder::{Cpu as Software, D3d11va};
+    #[test]
+    fn decoder_policy() {
+        let uhd = Some((3840, 2160));
+        for mode in [Auto, Cpu, Gpu] {
+            assert_eq!(Acceleration::parse(mode.code()), mode);
+        }
+        assert_eq!(Acceleration::parse("invalid"), Auto);
+        assert_eq!(Auto.decoder(uhd, false), Software);
+        assert_eq!(Auto.decoder(Some((1920, 1080)), true), Software);
+        assert_eq!(Cpu.decoder(uhd, true), Software);
+        if cfg!(windows) {
+            assert_eq!(Auto.decoder(uhd, true), D3d11va);
+            assert_eq!(Gpu.decoder(None, false), D3d11va);
+        }
+        assert_eq!(D3d11va.attempts().collect::<Vec<_>>(), [D3d11va, Software]);
+        assert_eq!(Software.attempts().collect::<Vec<_>>(), [Software]);
+    }
 }
