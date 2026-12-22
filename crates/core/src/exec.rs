@@ -86,6 +86,52 @@ pub fn run_extract(
     )
 }
 
+/// Отдельная операция с явным перекодированием аудио. Обычный mux остаётся без изменений.
+pub fn export_tempo(
+    info: &MediaInfo,
+    plan: &crate::extract::ExtractPlan,
+    tempo: f64,
+    tools: &ToolPaths,
+    cancel: Arc<AtomicBool>,
+    on_event: impl FnMut(ExecEvent),
+) -> Result<MuxOutcome> {
+    if plan.tracks.len() != 1
+        || plan.container != crate::extract::ExtractContainer::Mka
+        || !(0.8..=1.25).contains(&tempo)
+    {
+        return Err(Error::InvalidPlan(
+            "Нужна одна аудиодорожка, MKA и темп от 80 до 125%".into(),
+        ));
+    }
+    let mut job = plan.clone();
+    job.backend = Some(Backend::Ffmpeg);
+    job.overwrite = false;
+    let mut prepared = crate::extract::prepare_extract(info, &job, tools)?;
+    let args = &mut prepared.spec.args;
+    let codec = args
+        .windows(2)
+        .position(|a| a[0] == "-c" && a[1] == "copy")
+        .ok_or_else(|| Error::InvalidPlan("Не найден кодек вывода".into()))?;
+    args.splice(
+        codec..codec + 2,
+        [
+            "-af".into(),
+            format!("atempo={tempo:.9}").into(),
+            "-c:a".into(),
+            "flac".into(),
+        ],
+    );
+    run_prepared(
+        prepared,
+        info.duration_ms.map(|ms| (ms as f64 / tempo) as u64),
+        false,
+        &[&info.path],
+        cancel,
+        on_event,
+        |part| crate::verify::verify_extract_report(part, info, &job, tools),
+    )
+}
+
 fn run_prepared(
     prepared: PreparedCommand,
     duration_ms: Option<u64>,

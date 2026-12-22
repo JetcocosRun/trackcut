@@ -30,6 +30,7 @@ pub struct Settings {
     /// `dark` | `light` | `system`
     pub theme: String,
     pub notify: bool,
+    pub auto_update: bool,
     /// Позиция и размер окна: x, y, ширина, высота.
     pub window: Option<(f32, f32, f32, f32)>,
 }
@@ -51,6 +52,7 @@ impl Default for Settings {
             split_ranges: String::new(),
             theme: "dark".to_string(),
             notify: true,
+            auto_update: true,
             window: None,
         }
     }
@@ -100,6 +102,7 @@ impl Settings {
                 }
                 "split_ranges" => settings.split_ranges = value.to_string(),
                 "theme" => settings.theme = value.to_string(),
+                "auto_update" => settings.auto_update = flag(value),
                 "notify" => settings.notify = flag(value),
                 "window" => settings.window = parse_window(value),
                 _ => {}
@@ -139,6 +142,7 @@ impl Settings {
         text.push_str(&format!("split_minutes={:.1}\n", self.split_minutes));
         text.push_str(&format!("split_ranges={}\n", self.split_ranges));
         text.push_str(&format!("theme={}\n", self.theme));
+        text.push_str(&format!("auto_update={}\n", number(self.auto_update)));
         text.push_str(&format!("notify={}\n", number(self.notify)));
         if let Some((x, y, width, height)) = self.window {
             text.push_str(&format!("window={x:.0},{y:.0},{width:.0},{height:.0}\n"));

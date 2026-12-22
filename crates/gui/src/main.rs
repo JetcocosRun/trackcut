@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod i18n;
 mod preview;
+mod update;
 
 use app::App;
 

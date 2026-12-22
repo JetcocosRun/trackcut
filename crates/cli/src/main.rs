@@ -324,10 +324,19 @@ fn cmd_sync(
             format!("{:.0}", estimate.score.max(0.0) * 100.0),
         ],
     ));
-    ui.say(&ui.f(
-        "Подсказка: --add \"{}\" --add-delay {}",
-        &[extra.display().to_string(), estimate.delay_ms.to_string()],
-    ));
+    use trackcut_core::sync::SyncPattern;
+    let (pattern, tempo, residual) = match estimate.pattern {
+        SyncPattern::Constant => ("constant", None, None),
+        SyncPattern::Uncertain => ("uncertain", None, None),
+        SyncPattern::Drift { tempo, offset_ms } => ("drift", Some(tempo), Some(offset_ms)),
+        SyncPattern::PossibleEdit => ("possible_edit", None, None),
+    };
+    if estimate.pattern == SyncPattern::Constant {
+        ui.say(&ui.f(
+            "Подсказка: --add \"{}\" --add-delay {}",
+            &[extra.display().to_string(), estimate.delay_ms.to_string()],
+        ));
+    }
     for warning in &estimate.warnings {
         ui.warn(warning);
     }
@@ -341,6 +350,8 @@ fn cmd_sync(
         let value = serde_json::json!({
             "offset_ms": estimate.delay_ms,
             "confidence": confidence,
+            "pattern":pattern,"tempo":tempo,"residual_offset_ms":residual,
+            "measurements": estimate.points.iter().map(|p|serde_json::json!({"time_ms":p.time_ms,"offset_ms":p.delay_ms,"confidence":p.score})).collect::<Vec<_>>(),
             "windows_agree": estimate.windows_agree,
             "windows_total": estimate.windows_total,
             "warnings": estimate.warnings,

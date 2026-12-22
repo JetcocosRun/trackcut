@@ -2,6 +2,7 @@
 #
 # Использование:
 #   .\pack.ps1                 # сборка + dist\TrackCut-<ver>-portable.zip + setup.exe
+#   .\pack.ps1 -Lite           # после build-ffmpeg.ps1, отдельная поставка в dist\lite
 #   .\pack.ps1 -SkipBuild      # взять уже собранные exe из target\release
 #   .\pack.ps1 -NoSetup        # только ZIP
 #   .\pack.ps1 -Iscc "C:\...\ISCC.exe"
@@ -10,6 +11,7 @@
 # mkvextract. Остальное из tools (ffplay, GUI MKVToolNix, документация) не попадает.
 
 param(
+    [switch]$Lite,
     [switch]$SkipBuild,
     [switch]$NoSetup,
     [string]$Iscc = ""
@@ -36,6 +38,13 @@ if (Get-Process trackcut -ErrorAction SilentlyContinue) {
 
 $dist = Join-Path $root "dist"
 $stageName = "TrackCut-$version"
+$ffmpegRoot = Join-Path $root "tools\ffmpeg"
+if ($Lite) {
+    $dist = Join-Path $dist "lite"
+    $stageName += "-lite"
+    $ffmpegRoot = Join-Path $root "target\fflight\runtime"
+    if (-not (Test-Path "$ffmpegRoot\bin\ffprobe.exe")) { Fail "Сначала запустите build-ffmpeg.ps1" }
+}
 $stage = Join-Path $dist $stageName
 
 # --- release-сборка ---------------------------------------------------------
@@ -52,12 +61,17 @@ if (-not $SkipBuild) {
         $env:CXX = "g++"
     }
     Write-Host "Сборка release..." -ForegroundColor Cyan
-    & cargo build --release
+    & cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { Fail "cargo build --release завершился с кодом $LASTEXITCODE" }
 }
 
 # --- подготовка папки -------------------------------------------------------
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+if ($version -notmatch '^\d+\.\d+\.\d+([-+][\w.-]+)?$') { Fail "Некорректная версия" }
+if (Test-Path $stage) {
+    $resolved = (Resolve-Path -LiteralPath $stage).Path
+    if ($resolved -ne $stage -or (Get-Item -LiteralPath $stage).LinkType) { Fail "Недопустимый путь $stage" }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 New-Item -ItemType Directory -Path $stage | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stage "licenses") | Out-Null
 
@@ -75,13 +89,26 @@ CopyRequired (Join-Path $root "installer\THIRD-PARTY-NOTICES.txt") (Join-Path $s
 CopyRequired (Join-Path $root "LICENSE-MIT") (Join-Path $stage "LICENSE-MIT")
 CopyRequired (Join-Path $root "LICENSE-APACHE") (Join-Path $stage "LICENSE-APACHE")
 
-CopyRequired (Join-Path $root "tools\ffmpeg\bin\ffmpeg.exe") (Join-Path $stage "tools\ffmpeg\bin\ffmpeg.exe")
-CopyRequired (Join-Path $root "tools\ffmpeg\bin\ffprobe.exe") (Join-Path $stage "tools\ffmpeg\bin\ffprobe.exe")
+CopyRequired (Join-Path $ffmpegRoot "bin\ffmpeg.exe") (Join-Path $stage "tools\ffmpeg\bin\ffmpeg.exe")
+CopyRequired (Join-Path $ffmpegRoot "bin\ffprobe.exe") (Join-Path $stage "tools\ffmpeg\bin\ffprobe.exe")
 CopyRequired (Join-Path $root "tools\mkvtoolnix\mkvmerge.exe") (Join-Path $stage "tools\mkvtoolnix\mkvmerge.exe")
 CopyRequired (Join-Path $root "tools\mkvtoolnix\mkvextract.exe") (Join-Path $stage "tools\mkvtoolnix\mkvextract.exe")
 
-CopyRequired (Join-Path $root "tools\ffmpeg\LICENSE.txt") (Join-Path $stage "licenses\ffmpeg.txt")
+CopyRequired (Join-Path $ffmpegRoot "LICENSE.txt") (Join-Path $stage "licenses\ffmpeg.txt")
 CopyRequired (Join-Path $root "tools\mkvtoolnix\doc\COPYING.txt") (Join-Path $stage "licenses\mkvtoolnix.txt")
+
+if ($Lite) {
+    Copy-Item "$ffmpegRoot\bin\*.dll" "$stage\tools\ffmpeg\bin" -ErrorAction Stop
+    Copy-Item "$ffmpegRoot\licenses" "$stage\licenses\ffmpeg-deps" -Recurse
+    $notice = "$stage\THIRD-PARTY-NOTICES.txt"
+    $text = Get-Content -LiteralPath $notice -Raw -Encoding UTF8
+    $text = $text.Replace("N-128909-g604ef3784d-20261114 (сборка gyan.dev)", "9.1-TrackCut (Lite, shared)")
+    $text = $text.Replace("Сборка и её исходные тексты: https://www.gyan.dev/ffmpeg/builds/", "Исходники FFmpeg 9.1: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz`nЗависимости MSYS2 и параметры сборки см. в licenses/ffmpeg-deps.")
+    Set-Content -LiteralPath $notice -Value $text -Encoding UTF8
+}
+
+$edition = if ($Lite) { "lite" } else { "full" }
+Set-Content -LiteralPath (Join-Path $stage "edition.txt") -Value $edition -Encoding ASCII
 
 # Портативный режим: настройки пишутся рядом с программой.
 New-Item -ItemType File -Path (Join-Path $stage "portable.ini") | Out-Null
@@ -114,7 +141,7 @@ if (-not $NoSetup) {
     } else {
         Remove-Item $setup -ErrorAction SilentlyContinue
         Write-Host "Сборка установщика..." -ForegroundColor Cyan
-        & $Iscc "/DMyAppVersion=$version" "/DStageDir=$stage" "/O$dist" (Join-Path $root "installer\TrackCut.iss")
+        & $Iscc "/DMyOutputName=$stageName-setup" "/DMyAppVersion=$version" "/DStageDir=$stage" "/O$dist" (Join-Path $root "installer\TrackCut.iss")
         if ($LASTEXITCODE -ne 0) { Fail "ISCC завершился с кодом $LASTEXITCODE" }
     }
 }
@@ -136,4 +163,4 @@ Write-Host ("Папка:    {0} ({1:N0} МБ)" -f $stage, ((Get-ChildItem $stage
 foreach ($file in $artifacts) {
     Write-Host ("Файл:     {0} ({1:N0} МБ)" -f ([IO.Path]::GetFileName($file)), ((Get-Item $file).Length / 1MB))
 }
-Write-Host "Суммы:    dist\SHA256SUMS.txt"
+Write-Host "Суммы:    $sums"

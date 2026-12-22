@@ -1,6 +1,31 @@
 //! Deutsch.
 
 lang_table! {
+    "Оценка размера недоступна" => "Größe unbekannt",
+    "Исключено дорожек" => "Entfernte Spuren",
+    "Без перекодирования" => "Ohne Neukodierung",
+    "Перетащите нижнюю волну" => "Untere Welle ziehen",
+    "Темп" => "Tempo",
+    "Сдвиг после экспорта" => "Versatz nach Export",
+    "Коррекция темпа · MKA / FLAC" => "Tempo anpassen · MKA / FLAC",
+    "Звук будет перекодирован. Добавьте MKA вместо исходной дорожки. Сдвиг задаётся отдельно." => "Audio wird neu kodiert. Originalspur durch MKA ersetzen. Versatz separat einstellen.",
+    "Сохранить MKA" => "MKA speichern",
+    "Возможны монтажные отличия" => "Mögliche Schnittunterschiede",
+    "Слабое совпадение" => "Geringe Übereinstimmung",
+    "Постепенный рассинхрон" => "Zunehmender Versatz",
+    "Проверять обновления при запуске" => "Beim Start nach Updates suchen",
+    "Проверить обновления" => "Nach Updates suchen",
+    "Проверка обновлений…" => "Suche nach Updates…",
+    "Загрузка и проверка обновления…" => "Update wird geladen und geprüft…",
+    "Скачать обновление" => "Update herunterladen",
+    "Сохраните проект перед перезапуском." => "Projekt vor dem Neustart speichern.",
+    "Установить и перезапустить" => "Installieren und neu starten",
+    "Установлена последняя версия" => "Version ist aktuell",
+    "Нет пакета для этой редакции" => "Kein Paket für diese Edition",
+    "GitHub недоступен" => "GitHub nicht erreichbar",
+    "Ошибка проверки SHA-256" => "SHA-256-Prüfung fehlgeschlagen",
+    "Ошибка обновления" => "Update fehlgeschlagen",
+
     // Верхняя панель и общее
     "Добавить файлы" => "Dateien hinzufügen",
     "＋ Добавить файлы" => "＋ Dateien hinzufügen",

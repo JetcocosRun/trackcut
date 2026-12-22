@@ -1,3 +1,5 @@
+mod alignment;
+mod savings;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +34,16 @@ const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 const ORANGE: Color32 = Color32::from_rgb(251, 191, 36);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+
+const PRIMARY: Color32 = Color32::from_rgb(48, 101, 212);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceTab {
+    Tracks,
+    Chapters,
+    External,
+    Append,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContainerChoice {
@@ -234,7 +246,8 @@ enum ProbeMsg {
     Done(usize, Result<MediaInfo, String>),
     ExtraPick(Result<MediaInfo, String>),
     SyncDone {
-        source: usize,
+        owner: PathBuf,
+        target: PathBuf,
         uid: usize,
         internal: bool,
         result: Result<OffsetEstimate, String>,
@@ -308,8 +321,19 @@ impl Clone for JobState {
 }
 
 enum JobOp {
-    Mux { info: MediaInfo, plan: MuxPlan },
-    Extract { info: MediaInfo, plan: ExtractPlan },
+    Tempo {
+        info: MediaInfo,
+        plan: ExtractPlan,
+        tempo: f64,
+    },
+    Mux {
+        info: MediaInfo,
+        plan: MuxPlan,
+    },
+    Extract {
+        info: MediaInfo,
+        plan: ExtractPlan,
+    },
 }
 
 struct Job {
@@ -320,6 +344,7 @@ struct Job {
 
 /// Окно синхрона: кадр из видео, обе дорожки и подгонка сдвига.
 struct SyncWindow {
+    alignment: alignment::Alignment,
     source: usize,
     uid: usize,
     internal: bool,
@@ -346,6 +371,7 @@ struct SyncWindow {
 const SYNC_TOKEN_BASE: u64 = 1 << 40;
 
 pub struct App {
+    updater: crate::update::Updater,
     tools: ToolPaths,
     tool_versions: Vec<(String, Option<String>)>,
 
@@ -370,6 +396,7 @@ pub struct App {
     lang: Lang,
 
     filter: String,
+    workspace_tab: WorkspaceTab,
     tags_open: Option<usize>,
     extra_pick: Option<ExtraPick>,
 
@@ -415,6 +442,7 @@ impl App {
 
         let lang = cfg.lang;
         let mut app = Self {
+            updater: crate::update::Updater::new(cfg.auto_update),
             tools,
             tool_versions,
             files: Vec::new(),
@@ -435,6 +463,7 @@ impl App {
             split_ranges: cfg.split_ranges.clone(),
             lang,
             filter: String::new(),
+            workspace_tab: WorkspaceTab::Tracks,
             tags_open: None,
             extra_pick: None,
             job: JobState::Idle,
@@ -577,12 +606,13 @@ impl App {
                     continue;
                 }
                 ProbeMsg::SyncDone {
-                    source,
+                    owner,
+                    target,
                     uid,
                     internal,
                     result,
                 } => {
-                    self.apply_sync_result(source, uid, internal, result);
+                    self.apply_sync_result(owner, target, uid, internal, result);
                     continue;
                 }
             };
@@ -889,9 +919,17 @@ impl App {
             || self.is_busy()
             || self.preview.token.is_some()
             || self
+                .files
+                .iter()
+                .flat_map(|e| &e.extras)
+                .flat_map(|e| &e.tracks)
+                .any(|t| t.syncing)
+            || self
                 .sync_window
                 .as_ref()
-                .map(|window| window.playing || window.video_playing || window.frame_pending)
+                .map(|window| {
+                    window.syncing || window.playing || window.video_playing || window.frame_pending
+                })
                 .unwrap_or(false)
         {
             let video_running = self
@@ -1115,13 +1153,21 @@ impl App {
                     }
                 };
 
-                let is_extract = matches!(job.op, JobOp::Extract { .. });
+                let is_extract = !matches!(job.op, JobOp::Mux { .. });
                 let result = match &job.op {
                     JobOp::Mux { info, plan } => trackcut_core::exec::run_mux_protected(
                         info,
                         plan,
                         &tools,
                         &protected,
+                        cancel.clone(),
+                        forward,
+                    ),
+                    JobOp::Tempo { info, plan, tempo } => trackcut_core::exec::export_tempo(
+                        info,
+                        plan,
+                        *tempo,
+                        &tools,
                         cancel.clone(),
                         forward,
                     ),
@@ -1245,8 +1291,10 @@ impl App {
         }
         let time_ms = trackcut_core::preview::preview_start_ms(info.duration_ms);
 
+        let alignment = alignment::Alignment::new(entry, source, uid, internal);
         self.stop_sync_playback();
         self.sync_window = Some(SyncWindow {
+            alignment,
             source,
             uid,
             internal,
@@ -1462,6 +1510,19 @@ impl App {
         let Some(mut window) = self.sync_window.take() else {
             return;
         };
+        if !self.files.get(self.selected).is_some_and(|e| {
+            e.path == window.alignment.owner
+                && (window.internal
+                    || e.extras.get(window.source).is_some_and(|x| {
+                        x.info.path == window.alignment.target
+                            && x.tracks.iter().any(|t| t.uid == window.uid)
+                    }))
+        }) {
+            self.sync_window = Some(window);
+            self.stop_sync_playback();
+            self.sync_window = None;
+            return;
+        }
         let main_info = self
             .files
             .get(self.selected)
@@ -1509,6 +1570,7 @@ impl App {
         egui::Window::new(tr(self.lang, "Синхрон дорожки"))
             .open(&mut open)
             .default_width(790.0)
+            .vscroll(true)
             .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -1538,7 +1600,7 @@ impl App {
                     if let Some(texture) = &window.texture {
                         let max_width = ui.available_width().min(760.0);
                         let scale = (max_width / window.image_size[0])
-                            .min(400.0 / window.image_size[1])
+                            .min(235.0 / window.image_size[1])
                             .max(0.1);
                         let size =
                             egui::vec2(window.image_size[0] * scale, window.image_size[1] * scale);
@@ -1617,10 +1679,15 @@ impl App {
 
                 ui.add_space(6.0);
                 ui.separator();
+                stop_play |=
+                    window
+                        .alignment
+                        .show(ui, self, &mut window.time_ms, &mut window.delay_ms);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr(self.lang, "Сдвиг")).strong());
                     let response = ui.add(
                         egui::Slider::new(&mut window.delay_ms, -10_000..=10_000)
+                            .clamping(egui::SliderClamping::Edits)
                             .suffix(format!(" {}", tr(self.lang, "мс")))
                             .step_by(1.0),
                     );
@@ -1699,6 +1766,7 @@ impl App {
             });
 
         if close || !open {
+            self.sync_window = Some(window);
             self.stop_sync_playback();
             self.sync_window = None;
             self.status = tr(self.lang, "Окно синхрона закрыто").to_string();
@@ -1719,6 +1787,40 @@ impl App {
             }
         }
 
+        if std::mem::take(&mut window.alignment.export) {
+            let entry = &self.files[self.selected];
+            let info = if internal {
+                entry.info.clone().unwrap()
+            } else {
+                entry.extras[source].info.clone()
+            };
+            let tempo = window.alignment.tempo;
+            let name = format!(
+                "{}-{}-x{tempo:.7}.mka",
+                info.path.file_stem().unwrap_or_default().to_string_lossy(),
+                uid + 1
+            );
+            if let Some(output) = rfd::FileDialog::new()
+                .add_filter("Matroska Audio", &["mka"])
+                .set_file_name(name)
+                .save_file()
+            {
+                let plan = ExtractPlan {
+                    input: info.path.clone(),
+                    output: output.with_extension("mka"),
+                    tracks: vec![uid],
+                    container: ExtractContainer::Mka,
+                    overwrite: false,
+                    backend: None,
+                };
+                self.start_extract(Job {
+                    file_index: self.selected,
+                    label: format!("MKA / FLAC ×{tempo:.7}"),
+                    op: JobOp::Tempo { info, plan, tempo },
+                });
+                stop_play = true;
+            }
+        }
         window.open = open;
         self.sync_window = Some(window);
 
@@ -1804,7 +1906,8 @@ impl App {
             let result = estimate_delay(&tools, &info, main_uid, &extra_info, uid)
                 .map_err(|err| err.to_string());
             let _ = tx.send(ProbeMsg::SyncDone {
-                source,
+                owner: info.path,
+                target: extra_info.path,
                 uid,
                 internal: false,
                 result,
@@ -1861,7 +1964,8 @@ impl App {
             let result =
                 estimate_delay(&tools, &info, reference, &info, uid).map_err(|err| err.to_string());
             let _ = tx.send(ProbeMsg::SyncDone {
-                source: 0,
+                owner: info.path.clone(),
+                target: info.path,
                 uid,
                 internal: true,
                 result,
@@ -1871,127 +1975,72 @@ impl App {
 
     fn apply_sync_result(
         &mut self,
-        source: usize,
+        owner: PathBuf,
+        target: PathBuf,
         uid: usize,
         internal: bool,
         result: Result<OffsetEstimate, String>,
     ) {
-        let selected = self.selected;
-        let note_text;
-        let mut delay_value = 0;
-        let estimated_ok = result.is_ok();
-
+        use trackcut_core::sync::SyncPattern;
+        let Some(entry) = self.files.iter_mut().find(|e| e.path == owner) else {
+            return;
+        };
+        let (delay, note) = match &result {
+            Ok(e) => {
+                let label = match e.pattern {
+                    SyncPattern::Constant => tr(self.lang, "Сдвиг"),
+                    SyncPattern::PossibleEdit => tr(self.lang, "Возможны монтажные отличия"),
+                    SyncPattern::Uncertain => tr(self.lang, "Слабое совпадение"),
+                    SyncPattern::Drift { .. } => tr(self.lang, "Постепенный рассинхрон"),
+                };
+                let delay =
+                    (e.pattern == SyncPattern::Constant && e.score >= 0.2).then_some(e.delay_ms);
+                let value = delay
+                    .map(|d| format!(" {d:+} {}", tr(self.lang, "мс")))
+                    .unwrap_or_default();
+                self.log.extend(e.warnings.iter().cloned());
+                (
+                    delay,
+                    format!(
+                        "{label}{value} · {}/{} · r = {:.2}",
+                        e.windows_agree, e.windows_total, e.score
+                    ),
+                )
+            }
+            Err(err) => (None, err.clone()),
+        };
         if internal {
-            note_text = match &result {
-                Ok(estimate) => {
-                    delay_value = estimate.delay_ms;
-                    self.status = match estimate.warnings.first() {
-                        Some(warning) => format!(
-                            "{} {} {}. {} {warning}",
-                            tr(self.lang, "Сдвиг"),
-                            estimate.delay_ms,
-                            tr(self.lang, "мс"),
-                            tr(self.lang, "но")
-                        ),
-                        None => format!(
-                            "{}: {} {}",
-                            tr(self.lang, "Сдвиг подобран:"),
-                            estimate.delay_ms,
-                            tr(self.lang, "мс")
-                        ),
-                    };
-                    for warning in &estimate.warnings {
-                        self.log
-                            .push(format!("{}: {warning}", tr(self.lang, "Сдвиг")));
-                    }
-                    Some(format!(
-                        "{}{} {} · {} {}/{} · {} {:.0}%",
-                        if estimate.delay_ms > 0 { "+" } else { "" },
-                        estimate.delay_ms,
-                        tr(self.lang, "мс"),
-                        tr(self.lang, "окна"),
-                        estimate.windows_agree,
-                        estimate.windows_total,
-                        tr(self.lang, "совпадение"),
-                        estimate.score.max(0.0) * 100.0
-                    ))
-                }
-                Err(err) => {
-                    self.status = tr(self.lang, "Не удалось подобрать сдвиг").to_string();
-                    Some(format!("{}: {err}", tr(self.lang, "не удалось")))
-                }
-            };
-            if estimated_ok {
-                if let Some(entry) = self.files.get_mut(selected) {
-                    if let Some(slot) = entry.keep_delay.get_mut(uid) {
-                        *slot = delay_value;
-                    }
-                }
+            if let (Some(slot), Some(d)) = (entry.keep_delay.get_mut(uid), delay) {
+                *slot = d;
             }
         } else {
-            let Some(entry) = self.files.get_mut(selected) else {
+            let Some(t) = entry
+                .extras
+                .iter_mut()
+                .find(|x| x.info.path == target)
+                .and_then(|x| x.tracks.iter_mut().find(|t| t.uid == uid))
+            else {
                 return;
             };
-            let Some(extra) = entry.extras.get_mut(source) else {
-                return;
-            };
-            let Some(track) = extra.tracks.iter_mut().find(|track| track.uid == uid) else {
-                return;
-            };
-            track.syncing = false;
-            match result {
-                Ok(estimate) => {
-                    track.delay_ms = estimate.delay_ms;
-                    delay_value = estimate.delay_ms;
-                    let sign = if estimate.delay_ms > 0 { "+" } else { "" };
-                    track.sync_note = Some(format!(
-                        "{sign}{} {} · {} {}/{} · {} {:.0}%",
-                        estimate.delay_ms,
-                        tr(self.lang, "мс"),
-                        tr(self.lang, "окна"),
-                        estimate.windows_agree,
-                        estimate.windows_total,
-                        tr(self.lang, "совпадение"),
-                        estimate.score.max(0.0) * 100.0
-                    ));
-                    self.status = match estimate.warnings.first() {
-                        Some(warning) => format!(
-                            "{} {} {}. {} {warning}",
-                            tr(self.lang, "Сдвиг"),
-                            estimate.delay_ms,
-                            tr(self.lang, "мс"),
-                            tr(self.lang, "но")
-                        ),
-                        None => format!(
-                            "{}: {} {}",
-                            tr(self.lang, "Сдвиг подобран:"),
-                            estimate.delay_ms,
-                            tr(self.lang, "мс")
-                        ),
-                    };
-                    for warning in &estimate.warnings {
-                        self.log
-                            .push(format!("{}: {warning}", tr(self.lang, "Сдвиг")));
-                    }
-                }
-                Err(err) => {
-                    track.sync_note = Some(format!("{}: {err}", tr(self.lang, "не удалось")));
-                    self.status = tr(self.lang, "Не удалось подобрать сдвиг").to_string();
-                }
+            t.syncing = false;
+            t.sync_note = Some(note.clone());
+            if let Some(d) = delay {
+                t.delay_ms = d;
             }
-            note_text = track.sync_note.clone();
         }
-
-        if let Some(window) = self.sync_window.as_mut() {
-            if window.internal == internal
-                && window.uid == uid
-                && (internal || window.source == source)
-            {
-                window.syncing = false;
-                window.sync_note = note_text;
-                if estimated_ok {
-                    window.delay_ms = delay_value;
-                }
+        self.status = note.clone();
+        if let Some(w) = self.sync_window.as_mut().filter(|w| {
+            w.internal == internal
+                && w.uid == uid
+                && w.alignment.owner == owner
+                && w.alignment.target == target
+        }) {
+            w.syncing = false;
+            w.sync_note = Some(note);
+            w.alignment.estimate = result.ok();
+            if let Some(d) = delay {
+                w.delay_ms = d;
+                self.stop_sync_playback();
             }
         }
     }
@@ -2277,6 +2326,21 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_channels(ctx);
         self.handle_input(ctx);
+        let busy = self.is_busy()
+            || self.probe_pending != 0
+            || self.preview.token.is_some()
+            || self.sync_window.is_some()
+            || self
+                .files
+                .iter()
+                .flat_map(|f| &f.extras)
+                .flat_map(|e| &e.tracks)
+                .any(|t| t.syncing);
+        if self.updater.show(ctx, self.lang, busy) {
+            self.settings(self.window_rect(ctx)).save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.show_top(ctx);
         self.show_left(ctx);
         self.show_bottom(ctx);
@@ -2307,6 +2371,7 @@ impl App {
             split_ranges: self.split_ranges.clone(),
             theme: self.cfg.theme.clone(),
             notify: self.cfg.notify,
+            auto_update: self.cfg.auto_update,
             window: window.or(self.cfg.window),
         }
     }
@@ -2354,7 +2419,23 @@ impl App {
                 continue;
             };
             if let Some(entry) = self.files.get(job.file_index) {
-                needed += total_kept_bytes(entry);
+                needed += savings::estimate(
+                    entry,
+                    self.output_container,
+                    self.keep_attachments,
+                    self.split,
+                )
+                .map(|v| v.after)
+                .unwrap_or_else(|| {
+                    total_kept_bytes(entry)
+                        + savings::extras(entry).unwrap_or(0)
+                        + entry
+                            .info
+                            .iter()
+                            .flat_map(|i| &i.attachments)
+                            .map(|a| a.size)
+                            .sum::<u64>()
+                });
             }
             for path in &plan.append {
                 needed += std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
@@ -2592,25 +2673,48 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
+                let (logo, _) = ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::hover());
+                ui.painter().rect_filled(logo, 7., PRIMARY);
+                for (i, h) in [3., 7., 5., 9., 3.].into_iter().enumerate() {
+                    let p = logo.center() + egui::vec2((i as f32 - 2.) * 4., 0.);
+                    let d = egui::vec2(0., h);
+                    ui.painter().line_segment([p - d, p + d], (2., Color32::WHITE));
+                }
                 ui.label(
                     RichText::new("TrackCut")
-                        .size(24.0)
+                        .size(21.0)
                         .strong()
                         .color(ui.visuals().strong_text_color()),
                 );
+                ui.add_space(12.0);
                 ui.label(
-                    RichText::new(tr(lang, "удаление дорожек без перекодирования"))
-                        .size(13.0)
+                    RichText::new(tr(self.lang, "Язык"))
+                        .small()
                         .color(MUTED),
                 );
+                let current = self.lang;
+                egui::ComboBox::from_id_salt("lang")
+                    .selected_text(current.label())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for lang in Lang::all() {
+                            if ui
+                                .selectable_label(current == lang, lang.label())
+                                .clicked()
+                                && current != lang
+                            {
+                                self.lang = lang;
+                            }
+                        }
+                    });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.is_busy(),
                             egui::Button::new(
                                 RichText::new(format!("＋ {}", tr(lang, "Добавить файлы")))
-                                    .strong(),
-                            ),
+                                    .strong().color(Color32::WHITE),
+                            ).fill(PRIMARY).min_size(egui::vec2(0., 31.)),
                         )
                         .clicked()
                     {
@@ -2689,8 +2793,11 @@ impl App {
     fn show_left(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("left")
             .resizable(true)
-            .default_width(300.0)
+            .default_width(282.0)
             .width_range(250.0..=420.0)
+            .frame(egui::Frame::side_top_panel(&ctx.style())
+                .fill(ctx.style().visuals.extreme_bg_color)
+                .inner_margin(12))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("left_scroll")
@@ -2698,30 +2805,7 @@ impl App {
                     .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr(self.lang, "Язык"))
-                            .small()
-                            .color(MUTED),
-                    );
-                    let current = self.lang;
-                    egui::ComboBox::from_id_salt("lang")
-                        .selected_text(current.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for lang in Lang::all() {
-                                if ui
-                                    .selectable_label(current == lang, lang.label())
-                                    .clicked()
-                                    && current != lang
-                                {
-                                    self.lang = lang;
-                                }
-                            }
-                        });
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(self.lang, "Файлы")).strong());
+                    ui.label(RichText::new(tr(self.lang, "Файлы")).size(15.).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{}", self.files.len()))
@@ -2737,8 +2821,8 @@ impl App {
                 let selected_index = self.selected;
                 egui::ScrollArea::vertical()
                     .id_salt("files")
-                    .max_height(230.0)
-                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() * 0.32).clamp(105., 270.))
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (index, entry) in self.files.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
@@ -2748,7 +2832,8 @@ impl App {
                                 );
 
                                 let name = entry.name();
-                                let short = truncate_chars(&name, 28);
+                                let width = (ui.available_width() - 44.).max(80.);
+                                let short = truncate_chars(&name, (width / 8.) as usize);
                                 let is_selected = index == selected_index;
                                 let label = if entry.probing {
                                     format!("{short}  …")
@@ -2759,7 +2844,14 @@ impl App {
                                 } else {
                                     short
                                 };
-                                let response = ui.selectable_label(is_selected, label);
+                                let detail = entry.info.as_ref().map(|info| {
+                                    let duration = info.duration_ms.map(format_duration).unwrap_or_default();
+                                    format!("\n{duration}   ·   {}", format_size(entry.file_size))
+                                }).unwrap_or_default();
+                                let response = ui.add_sized(
+                                    [width, 44.],
+                                    egui::SelectableLabel::new(is_selected, format!("{label}{detail}"))
+                                );
                                 if response.clicked() {
                                     select = Some(index);
                                 }
@@ -2769,7 +2861,7 @@ impl App {
                                     .add_enabled(
                                         !busy,
                                         egui::Button::new(
-                                            egui::RichText::new("✕").color(RED).small(),
+                                            egui::RichText::new("×").color(RED).small(),
                                         ),
                                     )
                                     .on_hover_text(tr(self.lang, "Убрать файл из списка"))
@@ -3015,6 +3107,9 @@ impl App {
                             self.open_project();
                         }
                     });
+                    if cfg!(windows) {
+                        self.updater.settings(ui, self.lang, &mut self.cfg.auto_update);
+                    }
                     let installed = *self.shell_menu.get_or_insert_with(shell_menu_installed);
                     let label = if installed {
                         tr(self.lang, "Убрать из меню Проводника")
@@ -3055,7 +3150,9 @@ impl App {
     }
 
     fn show_center(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(15))
+            .show(ctx, |ui| {
             if self.files.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(120.0);
@@ -3067,14 +3164,15 @@ impl App {
                     ui.label(
                         RichText::new(tr(
                             self.lang,
-                            "Покажу все дорожки: язык, название перевода, кодек, каналы и размер. \
-                             Отметьте ненужные — остальное скопируется без перекодирования.",
+                            "Готов к сборке: отметьте дорожки и нажмите «Собрать»",
                         ))
                         .color(MUTED),
                     );
                     ui.add_space(14.0);
                     if ui
-                        .button(RichText::new(tr(self.lang, "Открыть файл…")).size(16.0))
+                        .add(egui::Button::new(RichText::new(tr(self.lang, "Открыть файл…"))
+                            .size(16.0).color(Color32::WHITE)).fill(PRIMARY)
+                            .min_size(egui::vec2(164., 40.)))
                         .clicked()
                     {
                         self.pick_files();
@@ -3120,17 +3218,13 @@ impl App {
                 file_size = entry.file_size;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(entry.name()).size(18.0).strong());
+                    ui.add(egui::Label::new(RichText::new(entry.name()).size(19.0).strong()).truncate())
+                        .on_hover_text(entry.path.display().to_string());
                     if entry.probing {
                         ui.spinner();
                         ui.label(RichText::new(tr(self.lang, "читаю метаданные…")).color(MUTED));
                     }
                 });
-                ui.label(
-                    RichText::new(entry.path.display().to_string())
-                        .small()
-                        .color(MUTED),
-                );
 
                 if let Some(error) = &entry.error {
                     ui.add_space(8.0);
@@ -3178,428 +3272,177 @@ impl App {
                 );
                 ui.label(RichText::new(meta).color(MUTED).small());
 
-                ui.add_space(8.0);
+                ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text(tr(self.lang, "Фильтр: язык, название, кодек…"))
-                            .desired_width(230.0),
-                    );
-                    ui.separator();
-                    if ui.button(tr(self.lang, "Видео + лучшая аудио")).clicked() {
-                        preset_action = Some(Preset::BestAudio);
-                    }
-                    if ui.button(tr(self.lang, "Видео + аудио")).clicked() {
-                        preset_action = Some(Preset::VideoAudio);
-                    }
-                    if ui.button(tr(self.lang, "Всё")).clicked() {
-                        preset_action = Some(Preset::Everything);
-                    }
-                    if ui.button(tr(self.lang, "Только русский")).clicked() {
-                        preset_action = Some(Preset::RussianOnly);
-                    }
-                    if ui.button(tr(self.lang, "Снять все")).clicked() {
-                        preset_action = Some(Preset::Nothing);
-                    }
-                    if ui.button(tr(self.lang, "Правило → все файлы")).clicked() {
-                        apply_all = true;
+                    for (tab, label, count) in [
+                        (WorkspaceTab::Tracks, "Дорожки", info.streams.len()),
+                        (WorkspaceTab::Chapters, "Главы", info.chapters.len()),
+                        (WorkspaceTab::External, "Дорожки из других файлов", entry.extras.iter().map(|e| e.tracks.len()).sum()),
+                        (WorkspaceTab::Append, "Склейка (append)", entry.append.len()),
+                    ] {
+                        let mut title = tr(self.lang, label).to_string();
+                        if count > 0 {
+                            title.push_str(&format!("  {count}"));
+                        }
+                        ui.selectable_value(&mut self.workspace_tab, tab, RichText::new(title).strong());
                     }
                 });
-
-                let filter = self.filter.trim().to_ascii_lowercase();
-                let kept = entry.kept_count();
-                let total = info.streams.iter().filter(|s| s.kind.is_selectable()).count();
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {kept} {} {total} {}",
-                            tr(self.lang, "Оставлено"),
-                            tr(self.lang, "из"),
-                            tr(self.lang, "дорожек")
-                        ))
-                        .color(if kept == 0 { RED } else { MUTED })
-                        .small(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "· ~{} {}",
-                            format_size(total_kept_bytes(entry)),
-                            tr(self.lang, "в выходе")
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                });
-
-                ui.add_space(4.0);
-                egui::TopBottomPanel::bottom("center_lower")
-                    .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
-                ui.add_space(8.0);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(self.lang, "Главы")).strong());
-                    if info.chapters_count > 0 {
-                        ui.label(
-                            RichText::new(format!("{}", info.chapters_count))
-                                .color(MUTED)
-                                .small(),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(file) = &entry.chapters_file {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text(tr(self.lang, "Не импортировать главы"))
-                                .clicked()
-                            {
-                                chapters_clear = true;
-                            }
-                            let name = entry
-                                .chapters_label
-                                .clone()
-                                .unwrap_or_else(|| file.display().to_string());
-                            ui.label(
-                                RichText::new(truncate_chars(&name, 28))
-                                    .color(ACCENT)
-                                    .small(),
-                            )
-                            .on_hover_text(file.display().to_string());
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr(self.lang, "Импорт глав…")))
-                            .on_hover_text(tr(
-                                self.lang,
-                                "Взять главы из другого MKV или из файла глав (XML/OGM)",
-                            ))
-                            .clicked()
-                        {
-                            chapters_pick = true;
-                        }
-                    });
-                });
-                if info.chapters.is_empty() {
-                    ui.label(
-                        RichText::new(if info.chapters_count > 0 {
-                            tr(
-                                self.lang,
-                                "Список глав не прочитан — mkvmerge скопирует их как есть.",
-                            )
-                        } else {
-                            tr(
-                                self.lang,
-                                "Глав нет. Можно импортировать из другого файла.",
-                            )
-                        })
-                        .small()
-                        .color(MUTED),
-                    );
-                } else {
-                    egui::CollapsingHeader::new(format!(
-                        "{} ({})",
-                        tr(self.lang, "Список глав"),
-                        info.chapters.len()
-                    ))
-                        .id_salt("chapters")
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("chapters_scroll")
-                                .max_height(110.0)
-                                .show(ui, |ui| {
-                                    for (index, chapter) in info.chapters.iter().enumerate() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{:>2}. {}",
-                                                index + 1,
-                                                chapter.label()
-                                            ))
-                                            .small(),
-                                        );
-                                    }
-                                });
-                        });
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(self.lang, "Дорожки из других файлов")).strong());
-                    let extra_count: usize =
-                        entry.extras.iter().map(|extra| extra.tracks.len()).sum();
-                    if extra_count > 0 {
-                        ui.label(
-                            RichText::new(format!("+{extra_count}"))
-                                .color(GREEN)
-                                .small(),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr(self.lang, "＋ Взять из файла…")))
-                            .on_hover_text(tr(self.lang, "Пришить аудио или субтитры из другого релиза"))
-                            .clicked()
-                        {
-                            extra_pick = true;
-                        }
-                    });
-                });
-
-                if entry.extras.is_empty() {
-                    ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Например, озвучка из другого релиза: дорожка скопируется в результат без перекодирования. Сдвиг в мс поправит рассинхрон.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("extras_scroll")
-                        .max_height(152.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                    for (source_index, extra) in entry.extras.iter_mut().enumerate() {
-                        ui.add_space(4.0);
+                match self.workspace_tab {
+                    WorkspaceTab::Chapters => {
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr(self.lang, "Главы")).strong());
+                            if info.chapters_count > 0 {
+                                ui.label(
+                                    RichText::new(format!("{}", info.chapters_count))
+                                        .color(MUTED)
+                                        .small(),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(file) = &entry.chapters_file {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(tr(self.lang, "Не импортировать главы"))
+                                        .clicked()
+                                    {
+                                        chapters_clear = true;
+                                    }
+                                    let name = entry
+                                        .chapters_label
+                                        .clone()
+                                        .unwrap_or_else(|| file.display().to_string());
+                                    ui.label(
+                                        RichText::new(truncate_chars(&name, 28))
+                                            .color(ACCENT)
+                                            .small(),
+                                    )
+                                    .on_hover_text(file.display().to_string());
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(tr(self.lang, "Импорт глав…")))
+                                    .on_hover_text(tr(
+                                        self.lang,
+                                        "Взять главы из другого MKV или из файла глав (XML/OGM)",
+                                    ))
+                                    .clicked()
+                                {
+                                    chapters_pick = true;
+                                }
+                            });
+                        });
+                        if info.chapters.is_empty() {
                             ui.label(
-                                RichText::new(format!("📄 {}", truncate_chars(&extra.name(), 44)))
-                                    .color(ACCENT)
-                                    .small(),
-                            )
-                            .on_hover_text(extra.info.path.display().to_string());
+                                RichText::new(if info.chapters_count > 0 {
+                                    tr(
+                                        self.lang,
+                                        "Список глав не прочитан — mkvmerge скопирует их как есть.",
+                                    )
+                                } else {
+                                    tr(
+                                        self.lang,
+                                        "Глав нет. Можно импортировать из другого файла.",
+                                    )
+                                })
+                                .small()
+                                .color(MUTED),
+                            );
+                        } else {
+                            egui::CollapsingHeader::new(format!(
+                                "{} ({})",
+                                tr(self.lang, "Список глав"),
+                                info.chapters.len()
+                            ))
+                                .id_salt("chapters")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("chapters_scroll")
+                                        .max_height(ui.available_height())
+                                        .show(ui, |ui| {
+                                            for (index, chapter) in info.chapters.iter().enumerate() {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:>2}. {}",
+                                                        index + 1,
+                                                        chapter.label()
+                                                    ))
+                                                    .small(),
+                                                );
+                                            }
+                                        });
+                                });
+                        }
+                    }
+                    WorkspaceTab::External => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr(self.lang, "Дорожки из других файлов")).strong());
+                            let extra_count: usize =
+                                entry.extras.iter().map(|extra| extra.tracks.len()).sum();
+                            if extra_count > 0 {
+                                ui.label(
+                                    RichText::new(format!("+{extra_count}"))
+                                        .color(GREEN)
+                                        .small(),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(tr(self.lang, "＋ Взять из файла…")))
+                                    .on_hover_text(tr(self.lang, "Пришить аудио или субтитры из другого релиза"))
+                                    .clicked()
+                                {
+                                    extra_pick = true;
+                                }
+                            });
+                        });
+
+                        if entry.extras.is_empty() {
                             ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    tr(self.lang, "дорожек:"),
-                                    extra.tracks.len()
+                                RichText::new(tr(
+                                    self.lang,
+                                    "Например, озвучка из другого релиза: дорожка скопируется в результат без перекодирования. Сдвиг в мс поправит рассинхрон.",
                                 ))
                                 .small()
                                 .color(MUTED),
                             );
-                        });
-
-                        for (track_index, track) in extra.tracks.iter_mut().enumerate() {
-                            let stream = extra.info.streams.get(track.uid).cloned();
-                            ui.horizontal_wrapped(|ui| {
-                                let Some(stream) = &stream else {
-                                    ui.label(
-                                        RichText::new(tr(self.lang, "дорожка не найдена в файле"))
-                                            .color(RED)
-                                            .small(),
-                                    );
-                                    return;
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        stream.kind.icon(),
-                                        kind_label(self.lang, stream.kind)
-                                    ))
-                                    .color(kind_color(stream.kind))
-                                    .small(),
-                                );
-                                ui.label(RichText::new(stream.codec_display()).small());
-                                    ui.label(
-                                        RichText::new(truncate_chars(
-                                            &trackcut_core::extract::track_caption(stream),
-                                            30,
-                                        ))
-                                        .small(),
-                                    );
-                                ui.label(RichText::new(tr(self.lang, "сдвиг")).small().color(MUTED));
-                                ui.add(
-                                    egui::DragValue::new(&mut track.delay_ms)
-                                        .speed(10.0)
-                                        .range(-600_000..=600_000)
-                                        .suffix(format!(" {}", tr(self.lang, "мс"))),
-                                )
-                                .on_hover_text(tr(
-                                    self.lang,
-                                    "Положительное значение — дорожка зазвучит позже",
-                                ));
-                                ui.checkbox(&mut track.default, tr(self.lang, "По умолч.")).on_hover_text(
-                                    tr(self.lang, "Пометить дорожку как выбранную по умолчанию"),
-                                );
-                                if stream.kind == StreamKind::Audio && stream.ff_index.is_some() {
-                                    if track.syncing {
-                                        ui.add(egui::Spinner::new().size(12.0));
-                                        ui.label(
-                                            RichText::new(tr(self.lang, "сравниваю…"))
-                                                .small()
-                                                .color(MUTED),
-                                        );
-                                    } else if ui
-                                        .add_enabled(!busy, egui::Button::new("⏱").small())
-                                        .on_hover_text(tr(
-                                            self.lang,
-                                            "Подобрать сдвиг по звуку: сравнить с аудиодорожкой основного файла",
-                                        ))
-                                        .clicked()
-                                    {
-                                        extra_sync = Some((source_index, track.uid));
-                                    }
-                                    let playing = preview_token
-                                        == Some(extra_token(source_index, track.uid));
-                                    let label = if playing { "■" } else { "▶" };
-                                    if ui
-                                        .add(egui::Button::new(label).small())
-                                        .on_hover_text(tr(self.lang, "Прослушать 15 секунд"))
-                                        .clicked()
-                                    {
-                                        extra_preview = Some((source_index, track_index));
-                                    }
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new(tr(self.lang, "кадр")).small())
-                                        .on_hover_text(tr(
-                                            self.lang,
-                                            "Окно синхрона: кадр из видео, обе дорожки вместе и подгонка сдвига",
-                                        ))
-                                        .clicked()
-                                    {
-                                        sync_open = Some((source_index, track.uid));
-                                    }
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !busy,
-                                        egui::Button::new(
-                                            egui::RichText::new("✕").color(RED).small(),
-                                        ),
-                                    )
-                                    .on_hover_text(tr(self.lang, "Убрать дорожку из результата"))
-                                    .clicked()
-                                {
-                                    extra_remove = Some((source_index, track_index));
-                                }
-                            });
-                            if let Some(note) = &track.sync_note {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(18.0);
-                                    let color = if note.starts_with(tr(self.lang, "не удалось")) { RED } else { MUTED };
-                                    ui.label(RichText::new(note).small().color(color));
-                                });
-                            }
-                        }
-                    }
-                        });
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(self.lang, "Склейка (append)")).strong());
-                    if !entry.append.is_empty() {
-                        ui.label(
-                            RichText::new(format!("+{}", entry.append.len()))
-                                .color(GREEN)
-                                .small(),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr(self.lang, "＋ Приклеить файл…")))
-                            .on_hover_text(tr(
-                                self.lang,
-                                "Дописать другой файл в конец результата. Кодеки и параметры \
-                                 дорожек должны совпадать",
-                            ))
-                            .clicked()
-                        {
-                            append_pick = true;
-                        }
-                    });
-                });
-                if entry.append.is_empty() {
-                    ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Например, вторая часть фильма или продолжение серии — склеится в один файл без перекодирования.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("append_scroll")
-                        .max_height(96.0)
-                        .show(ui, |ui| {
-                    for (index, path) in entry.append.iter().enumerate() {
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}. {}",
-                                    index + 1,
-                                    truncate_chars(&name, 44)
-                                ))
-                                .small(),
-                            )
-                            .on_hover_text(path.display().to_string());
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("✕").color(RED).small(),
-                                    )
-                                    .small(),
-                                )
-                                .on_hover_text(tr(self.lang, "Убрать файл из склейки"))
-                                .clicked()
-                            {
-                                append_remove = Some(index);
-                            }
-                        });
-                    }
-                        });
-                }
-                    });
-
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    let table_height = ui.available_height().max(120.0);
-                    egui::ScrollArea::both()
-                        .id_salt("tracks")
-                        .auto_shrink([false, false])
-                        .max_height(table_height)
-                        .show(ui, |ui| {
-                            egui::Grid::new("track_grid")
-                                .striped(true)
-                                .num_columns(13)
-                                .spacing([10.0, 6.0])
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("extras_scroll")
+                                .max_height(ui.available_height())
+                                .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    for header in [
-                                        "", tr(self.lang, "Тип"), "№", tr(self.lang, "Кодек"), tr(self.lang, "Язык дорожки"), tr(self.lang, "Название"),
-                                        tr(self.lang, "Параметры"), tr(self.lang, "Размер"), tr(self.lang, "По умолч."), tr(self.lang, "Принуд."), tr(self.lang, "Файл"), "", "",
-                                    ] {
-                                        ui.label(RichText::new(header).strong().small());
-                                    }
-                                    ui.end_row();
+                            for (source_index, extra) in entry.extras.iter_mut().enumerate() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("📄 {}", truncate_chars(&extra.name(), 44)))
+                                            .color(ACCENT)
+                                            .small(),
+                                    )
+                                    .on_hover_text(extra.info.path.display().to_string());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            tr(self.lang, "дорожек:"),
+                                            extra.tracks.len()
+                                        ))
+                                        .small()
+                                        .color(MUTED),
+                                    );
+                                });
 
-                                    for (uid, stream) in info.streams.iter().enumerate() {
-                                        let haystack = format!(
-                                            "{} {} {} {}",
-                                            stream_name(self.lang, stream),
-                                            stream_language(self.lang, stream),
-                                            stream.codec_display(),
-                                            kind_label(self.lang, stream.kind)
-                                        )
-                                        .to_ascii_lowercase();
-                                        if !filter.is_empty() && !haystack.contains(&filter) {
-                                            continue;
-                                        }
-
-                                        let selectable = stream.kind.is_selectable();
-                                        let is_kept =
-                                            entry.keep.get(uid).copied().unwrap_or(false);
-
-                                        ui.add_enabled(
-                                            selectable,
-                                            egui::Checkbox::without_text(&mut entry.keep[uid]),
-                                        );
-
+                                for (track_index, track) in extra.tracks.iter_mut().enumerate() {
+                                    let stream = extra.info.streams.get(track.uid).cloned();
+                                    ui.horizontal_wrapped(|ui| {
+                                        let Some(stream) = &stream else {
+                                            ui.label(
+                                                RichText::new(tr(self.lang, "дорожка не найдена в файле"))
+                                                    .color(RED)
+                                                    .small(),
+                                            );
+                                            return;
+                                        };
                                         ui.label(
                                             RichText::new(format!(
                                                 "{} {}",
@@ -3609,170 +3452,410 @@ impl App {
                                             .color(kind_color(stream.kind))
                                             .small(),
                                         );
-
-                                        ui.label(
-                                            RichText::new(format!("{}", uid + 1))
-                                                .small()
-                                                .color(MUTED),
-                                        );
-
-                                        ui.label(stream.codec_display());
-
-                                        ui.label(stream_language(self.lang, stream));
-
-                                        let (name_text, color) = if stream.has_name() {
-                                            (stream.display_name().to_string(), ui.visuals().strong_text_color())
-                                        } else {
-                                            (tr(self.lang, "Без названия").to_string(), MUTED)
-                                        };
-                                        ui.label(
-                                            RichText::new(truncate_chars(&name_text, 34))
-                                                .color(color),
+                                        ui.label(RichText::new(stream.codec_display()).small());
+                                            ui.label(
+                                                RichText::new(truncate_chars(
+                                                    &trackcut_core::extract::track_caption(stream),
+                                                    30,
+                                                ))
+                                                .small(),
+                                            );
+                                        ui.label(RichText::new(tr(self.lang, "сдвиг")).small().color(MUTED));
+                                        ui.add(
+                                            egui::DragValue::new(&mut track.delay_ms)
+                                                .speed(10.0)
+                                                .range(-600_000..=600_000)
+                                                .suffix(format!(" {}", tr(self.lang, "мс"))),
                                         )
-                                        .on_hover_text(name_text);
-
-                                        ui.label(
-                                            RichText::new(params_for(self.lang, stream))
-                                                .small()
-                                                .color(MUTED),
+                                        .on_hover_text(tr(
+                                            self.lang,
+                                            "Положительное значение — дорожка зазвучит позже",
+                                        ));
+                                        ui.checkbox(&mut track.default, tr(self.lang, "По умолч.")).on_hover_text(
+                                            tr(self.lang, "Пометить дорожку как выбранную по умолчанию"),
                                         );
-
-                                        let size = stream
-                                            .effective_size(info.duration_ms)
-                                            .map(|bytes| {
-                                                let percent = if file_size > 0 {
-                                                    bytes as f64 / file_size as f64 * 100.0
-                                                } else {
-                                                    0.0
-                                                };
-                                                let approx = if stream.size_bytes.is_none()
-                                                    && stream.bitrate.is_some()
-                                                {
-                                                    "≈"
-                                                } else {
-                                                    ""
-                                                };
-                                                format!(
-                                                    "{approx}{} ({percent:.1}%)",
-                                                    format_size(bytes)
-                                                )
-                                            })
-                                            .unwrap_or_default();
-                                        ui.label(RichText::new(size).small());
-
-                                        ui.add_enabled(
-                                            selectable && is_kept,
-                                            egui::Checkbox::without_text(
-                                                &mut entry.default_flag[uid],
-                                            ),
-                                        );
-                                        ui.add_enabled(
-                                            selectable && is_kept,
-                                            egui::Checkbox::without_text(
-                                                &mut entry.forced_flag[uid],
-                                            ),
-                                        );
-
-                                        if stream.kind == StreamKind::Audio
-                                            || stream.kind == StreamKind::Subtitle
-                                        {
-                                            let ext = if stream.kind == StreamKind::Audio {
-                                                "mka"
-                                            } else {
-                                                "mks"
-                                            };
-                                            let response = ui
-                                                .add_enabled(
-                                                    !busy,
-                                                    egui::Button::new(
-                                                        egui::RichText::new(ext)
-                                                            .color(ACCENT)
-                                                            .small(),
-                                                    ),
-                                                )
-                                                .on_hover_text(format!(
-                                                    "{} .{ext} — {}",
-                                                    tr(self.lang, "Сохранить дорожку отдельным файлом"),
-                                                    tr(self.lang, "чтобы потом пришить к другому видео")
-                                                ));
-                                            if response.clicked() {
-                                                extract_request = Some(uid);
-                                            }
-                                        } else {
-                                            ui.label("");
-                                        }
-
-                                        if stream.kind == StreamKind::Audio
-                                            && stream.ff_index.is_some()
-                                        {
-                                            let playing = preview_token == Some(main_token(uid));
-                                            let label = if playing { "■" } else { "▶" };
-                                            let response = ui
-                                                .add(egui::Button::new(label).small())
+                                        if stream.kind == StreamKind::Audio && stream.ff_index.is_some() {
+                                            if track.syncing {
+                                                ui.add(egui::Spinner::new().size(12.0));
+                                                ui.label(
+                                                    RichText::new(tr(self.lang, "сравниваю…"))
+                                                        .small()
+                                                        .color(MUTED),
+                                                );
+                                            } else if ui
+                                                .add_enabled(!busy, egui::Button::new("⏱").small())
                                                 .on_hover_text(tr(
                                                     self.lang,
-                                                    "Прослушать 15 секунд этой дорожки",
-                                                ));
-                                            if response.clicked() {
-                                                preview_request = Some(uid);
-                                            }
-                                        } else {
-                                            ui.label("");
-                                        }
-
-                                        ui.horizontal(|ui| {
-                                            let delay =
-                                                entry.keep_delay.get(uid).copied().unwrap_or(0);
-                                            let shiftable = stream.kind == StreamKind::Audio
-                                                || stream.kind == StreamKind::Subtitle;
-                                            if shiftable {
-                                                let shifted = delay != 0;
-                                                let label = if shifted {
-                                                    format!("{} {delay:+}", tr(self.lang, "сдвиг"))
-                                                } else {
-                                                    tr(self.lang, "сдвиг").to_string()
-                                                };
-                                                let button = egui::Button::new(label).small();
-                                                let button = if shifted {
-                                                    button.fill(ACCENT.gamma_multiply(0.35))
-                                                } else {
-                                                    button
-                                                };
-                                                if ui
-                                                    .add(button)
-                                                    .on_hover_text(if shifted {
-                                                        format!(
-                                                            "{} {delay:+} {}. {}",
-                                                            tr(self.lang, "Дорожка сдвинута на"),
-                                                            tr(self.lang, "мс"),
-                                                            tr(self.lang, "Открыть окно синхрона")
-                                                        )
-                                                    } else {
-                                                        tr(
-                                                            self.lang,
-                                                            "Окно синхрона: кадр из видео и сдвиг этой дорожки относительно остальных",
-                                                        )
-                                                        .to_string()
-                                                    })
-                                                    .clicked()
-                                                {
-                                                    sync_internal = Some(uid);
-                                                }
-                                            }
-                                            if ui
-                                                .add(egui::Button::new("🏷").small())
-                                                .on_hover_text(tr(self.lang, "Все теги дорожки"))
+                                                    "Подобрать сдвиг по звуку: сравнить с аудиодорожкой основного файла",
+                                                ))
                                                 .clicked()
                                             {
-                                                tags_request = Some(uid);
+                                                extra_sync = Some((source_index, track.uid));
                                             }
+                                            let playing = preview_token
+                                                == Some(extra_token(source_index, track.uid));
+                                            let label = if playing { "■" } else { "▶" };
+                                            if ui
+                                                .add(egui::Button::new(label).small())
+                                                .on_hover_text(tr(self.lang, "Прослушать 15 секунд"))
+                                                .clicked()
+                                            {
+                                                extra_preview = Some((source_index, track_index));
+                                            }
+                                            if ui
+                                                .add_enabled(!busy, egui::Button::new(tr(self.lang, "кадр")).small())
+                                                .on_hover_text(tr(
+                                                    self.lang,
+                                                    "Окно синхрона: кадр из видео, обе дорожки вместе и подгонка сдвига",
+                                                ))
+                                                .clicked()
+                                            {
+                                                sync_open = Some((source_index, track.uid));
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    egui::RichText::new("×").color(RED).small(),
+                                                ),
+                                            )
+                                            .on_hover_text(tr(self.lang, "Убрать дорожку из результата"))
+                                            .clicked()
+                                        {
+                                            extra_remove = Some((source_index, track_index));
+                                        }
+                                    });
+                                    if let Some(note) = &track.sync_note {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(18.0);
+                                            let color = if note.starts_with(tr(self.lang, "не удалось")) { RED } else { MUTED };
+                                            ui.label(RichText::new(note).small().color(color));
                                         });
-
-                                        ui.end_row();
+                                    }
+                                }
+                            }
+                                });
+                        }
+                    }
+                    WorkspaceTab::Append => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr(self.lang, "Склейка (append)")).strong());
+                            if !entry.append.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("+{}", entry.append.len()))
+                                        .color(GREEN)
+                                        .small(),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(tr(self.lang, "＋ Приклеить файл…")))
+                                    .on_hover_text(tr(
+                                        self.lang,
+                                        "Дописать другой файл в конец результата. Кодеки и параметры \
+                                         дорожек должны совпадать",
+                                    ))
+                                    .clicked()
+                                {
+                                    append_pick = true;
+                                }
+                            });
+                        });
+                        if entry.append.is_empty() {
+                            ui.label(
+                                RichText::new(tr(
+                                    self.lang,
+                                    "Например, вторая часть фильма или продолжение серии — склеится в один файл без перекодирования.",
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("append_scroll")
+                                .max_height(ui.available_height())
+                                .show(ui, |ui| {
+                            for (index, path) in entry.append.iter().enumerate() {
+                                let name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| path.display().to_string());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}. {}",
+                                            index + 1,
+                                            truncate_chars(&name, 44)
+                                        ))
+                                        .small(),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("×").color(RED).small(),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(tr(self.lang, "Убрать файл из склейки"))
+                                        .clicked()
+                                    {
+                                        append_remove = Some(index);
                                     }
                                 });
+                            }
+                                });
+                        }
+                    }
+                    WorkspaceTab::Tracks => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text(tr(self.lang, "Фильтр: язык, название, кодек…"))
+                                    .desired_width(185.0),
+                            );
+                            ui.separator();
+                            if ui.button(tr(self.lang, "Видео + лучшая аудио")).clicked() {
+                                preset_action = Some(Preset::BestAudio);
+                            }
+                            if ui.button(tr(self.lang, "Видео + аудио")).clicked() {
+                                preset_action = Some(Preset::VideoAudio);
+                            }
+                            if ui.button(tr(self.lang, "Всё")).clicked() {
+                                preset_action = Some(Preset::Everything);
+                            }
+                            if ui.button(tr(self.lang, "Только русский")).clicked() {
+                                preset_action = Some(Preset::RussianOnly);
+                            }
+                            if ui.button(tr(self.lang, "Снять все")).clicked() {
+                                preset_action = Some(Preset::Nothing);
+                            }
+                            if ui.button(tr(self.lang, "Правило → все файлы")).clicked() {
+                                apply_all = true;
+                            }
                         });
-                });
+
+                        let filter = self.filter.trim().to_ascii_lowercase();
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            let table_height = (ui.available_height() - 30.).max(70.);
+                            let column_gap = ((ui.available_width() - 1070.) / 12.).clamp(8., 68.);
+                            egui::ScrollArea::both()
+                                .id_salt("tracks")
+                                .auto_shrink([false, false])
+                                .max_height(table_height)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("track_grid")
+                                        .striped(true)
+                                        .num_columns(13)
+                                        .min_row_height(30.0)
+                                        .spacing([column_gap, 5.0])
+                                        .show(ui, |ui| {
+                                            for header in [
+                                                "", tr(self.lang, "Тип"), "№", tr(self.lang, "Кодек"), tr(self.lang, "Язык дорожки"), tr(self.lang, "Название"),
+                                                tr(self.lang, "Параметры"), tr(self.lang, "Размер"), tr(self.lang, "По умолч."), tr(self.lang, "Принуд."), tr(self.lang, "Файл"), "", "",
+                                            ] {
+                                                ui.label(RichText::new(header).strong().small());
+                                            }
+                                            ui.end_row();
+
+                                            for (uid, stream) in info.streams.iter().enumerate() {
+                                                let haystack = format!(
+                                                    "{} {} {} {}",
+                                                    stream_name(self.lang, stream),
+                                                    stream_language(self.lang, stream),
+                                                    stream.codec_display(),
+                                                    kind_label(self.lang, stream.kind)
+                                                )
+                                                .to_ascii_lowercase();
+                                                if !filter.is_empty() && !haystack.contains(&filter) {
+                                                    continue;
+                                                }
+
+                                                let selectable = stream.kind.is_selectable();
+                                                let is_kept =
+                                                    entry.keep.get(uid).copied().unwrap_or(false);
+
+                                                ui.add_enabled(
+                                                    selectable,
+                                                    egui::Checkbox::without_text(&mut entry.keep[uid]),
+                                                );
+
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} {}",
+                                                        stream.kind.icon(),
+                                                        kind_label(self.lang, stream.kind)
+                                                    ))
+                                                    .color(kind_color(stream.kind))
+                                                    .small(),
+                                                );
+
+                                                ui.label(
+                                                    RichText::new(format!("{}", uid + 1))
+                                                        .small()
+                                                        .color(MUTED),
+                                                );
+
+                                                ui.label(stream.codec_display());
+
+                                                ui.label(stream_language(self.lang, stream));
+
+                                                let (name_text, color) = if stream.has_name() {
+                                                    (stream.display_name().to_string(), ui.visuals().strong_text_color())
+                                                } else {
+                                                    (tr(self.lang, "Без названия").to_string(), MUTED)
+                                                };
+                                                ui.label(
+                                                    RichText::new(truncate_chars(&name_text, 34))
+                                                        .color(color),
+                                                )
+                                                .on_hover_text(name_text);
+
+                                                ui.label(
+                                                    RichText::new(params_for(self.lang, stream))
+                                                        .small()
+                                                        .color(MUTED),
+                                                );
+
+                                                let size = stream
+                                                    .effective_size(info.duration_ms)
+                                                    .map(|bytes| {
+                                                        let percent = if file_size > 0 {
+                                                            bytes as f64 / file_size as f64 * 100.0
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                        let approx = if stream.size_bytes.is_none()
+                                                            && stream.bitrate.is_some()
+                                                        {
+                                                            "≈"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        format!(
+                                                            "{approx}{} ({percent:.1}%)",
+                                                            format_size(bytes)
+                                                        )
+                                                    })
+                                                    .unwrap_or_default();
+                                                ui.label(RichText::new(size).small());
+
+                                                ui.add_enabled(
+                                                    selectable && is_kept,
+                                                    egui::Checkbox::without_text(
+                                                        &mut entry.default_flag[uid],
+                                                    ),
+                                                );
+                                                ui.add_enabled(
+                                                    selectable && is_kept,
+                                                    egui::Checkbox::without_text(
+                                                        &mut entry.forced_flag[uid],
+                                                    ),
+                                                );
+
+                                                if stream.kind == StreamKind::Audio
+                                                    || stream.kind == StreamKind::Subtitle
+                                                {
+                                                    let ext = if stream.kind == StreamKind::Audio {
+                                                        "mka"
+                                                    } else {
+                                                        "mks"
+                                                    };
+                                                    let response = ui
+                                                        .add_enabled(
+                                                            !busy,
+                                                            egui::Button::new(
+                                                                egui::RichText::new(ext)
+                                                                    .color(ACCENT)
+                                                                    .small(),
+                                                            ),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "{} .{ext} — {}",
+                                                            tr(self.lang, "Сохранить дорожку отдельным файлом"),
+                                                            tr(self.lang, "чтобы потом пришить к другому видео")
+                                                        ));
+                                                    if response.clicked() {
+                                                        extract_request = Some(uid);
+                                                    }
+                                                } else {
+                                                    ui.label("");
+                                                }
+
+                                                if stream.kind == StreamKind::Audio
+                                                    && stream.ff_index.is_some()
+                                                {
+                                                    let playing = preview_token == Some(main_token(uid));
+                                                    let label = if playing { "■" } else { "▶" };
+                                                    let response = ui
+                                                        .add(egui::Button::new(label).small())
+                                                        .on_hover_text(tr(
+                                                            self.lang,
+                                                            "Прослушать 15 секунд этой дорожки",
+                                                        ));
+                                                    if response.clicked() {
+                                                        preview_request = Some(uid);
+                                                    }
+                                                } else {
+                                                    ui.label("");
+                                                }
+
+                                                ui.horizontal(|ui| {
+                                                    let delay =
+                                                        entry.keep_delay.get(uid).copied().unwrap_or(0);
+                                                    let shiftable = stream.kind == StreamKind::Audio
+                                                        || stream.kind == StreamKind::Subtitle;
+                                                    if shiftable {
+                                                        let shifted = delay != 0;
+                                                        let label = if shifted {
+                                                            format!("{} {delay:+}", tr(self.lang, "сдвиг"))
+                                                        } else {
+                                                            tr(self.lang, "сдвиг").to_string()
+                                                        };
+                                                        let button = egui::Button::new(label).small();
+                                                        let button = if shifted {
+                                                            button.fill(ACCENT.gamma_multiply(0.35))
+                                                        } else {
+                                                            button
+                                                        };
+                                                        if ui
+                                                            .add(button)
+                                                            .on_hover_text(if shifted {
+                                                                format!(
+                                                                    "{} {delay:+} {}. {}",
+                                                                    tr(self.lang, "Дорожка сдвинута на"),
+                                                                    tr(self.lang, "мс"),
+                                                                    tr(self.lang, "Открыть окно синхрона")
+                                                                )
+                                                            } else {
+                                                                tr(
+                                                                    self.lang,
+                                                                    "Окно синхрона: кадр из видео и сдвиг этой дорожки относительно остальных",
+                                                                )
+                                                                .to_string()
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            sync_internal = Some(uid);
+                                                        }
+                                                    }
+                                                    if ui
+                                                        .add(egui::Button::new("ⓘ").small())
+                                                        .on_hover_text(tr(self.lang, "Все теги дорожки"))
+                                                        .clicked()
+                                                    {
+                                                        tags_request = Some(uid);
+                                                    }
+                                                });
+
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        });
+                    }
+                }
 
                 let container = self.output_container.resolve(&entry.path);
                 if container.is_mp4_family()
@@ -3861,18 +3944,9 @@ impl App {
     fn show_bottom(&mut self, ctx: &egui::Context) {
         let job_state = self.job.clone();
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             match &job_state {
-                JobState::Idle => {
-                    ui.label(
-                        RichText::new(tr(
-                            self.lang,
-                            "Готов к сборке: отметьте дорожки и нажмите «Собрать»",
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                }
+                JobState::Idle => {}
                 JobState::Running {
                     index,
                     total,
@@ -3943,15 +4017,16 @@ impl App {
             }
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
                 let enabled = self.can_mux();
                 if ui
                     .add_enabled(
                         enabled,
                         egui::Button::new(
-                            RichText::new(format!("▶  {}", tr(self.lang, "Собрать"))).strong(),
+                            RichText::new(format!("▶  {}", tr(self.lang, "Собрать"))).strong().color(Color32::WHITE),
                         )
-                        .min_size(egui::vec2(130.0, 30.0)),
+                        .fill(PRIMARY)
+                        .min_size(egui::vec2(144.0, 36.0)),
                     )
                     .clicked()
                 {
@@ -3961,6 +4036,20 @@ impl App {
                     self.request_cancel();
                 }
 
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some((entry, info)) = self.files.get(self.selected).and_then(|e| Some((e, e.info.as_ref()?))) {
+                        let kept = entry.kept_count();
+                        let total = info.streams.iter().filter(|s| s.kind.is_selectable()).count();
+                        ui.label(RichText::new(format!("{} {kept} {} {total}", tr(self.lang, "Оставлено"), tr(self.lang, "из")))
+                            .color(if kept == 0 { RED } else { ui.visuals().strong_text_color() }));
+                        if kept > 0 {
+                            savings::show(ui, self.lang, savings::estimate(entry, self.output_container, self.keep_attachments, self.split));
+                        }
+                    }
+                });
+            });
+            savings::queue(self, ui);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(self.status.clone()).color(MUTED).small());
 
                 if self.preview.token.is_some() {
@@ -4557,17 +4646,28 @@ fn setup_style(ctx: &egui::Context, theme: &str) {
         visuals.selection.stroke.color = Color32::WHITE;
         visuals.hyperlink_color = Color32::from_rgb(30, 90, 170);
     } else {
-        visuals.panel_fill = Color32::from_rgb(22, 25, 32);
-        visuals.window_fill = Color32::from_rgb(28, 32, 41);
-        visuals.extreme_bg_color = Color32::from_rgb(16, 18, 24);
-        visuals.faint_bg_color = Color32::from_rgb(32, 37, 47);
-        visuals.selection.bg_fill = Color32::from_rgb(45, 78, 130);
+        visuals.panel_fill = Color32::from_rgb(25, 29, 37);
+        visuals.window_fill = Color32::from_rgb(30, 35, 45);
+        visuals.extreme_bg_color = Color32::from_rgb(17, 21, 28);
+        visuals.faint_bg_color = Color32::from_rgb(31, 36, 46);
+        visuals.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(49, 57, 70);
+        visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(203, 212, 228);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(40, 47, 60);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(51, 61, 78);
+        visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(221, 228, 242);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(53, 68, 91);
+        visuals.widgets.hovered.bg_stroke.color = ACCENT;
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(42, 73, 124);
+        visuals.selection.bg_fill = Color32::from_rgb(38, 69, 119);
         visuals.selection.stroke.color = Color32::WHITE;
         visuals.hyperlink_color = ACCENT;
     }
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);

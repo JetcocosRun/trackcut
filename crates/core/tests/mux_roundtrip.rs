@@ -637,3 +637,126 @@ fn unavailable_probe_never_reports_verified_success() {
     assert!(!warnings.is_empty());
     assert_eq!(warnings, result.warnings);
 }
+
+#[test]
+fn previews_render_video_and_mix_delayed_audio() {
+    use trackcut_core::preview::{
+        extract_frame, extract_pair_preview, extract_preview, extract_track_preview,
+    };
+    let Some(tools) = tools() else {
+        eprintln!("пропуск: ffmpeg/ffprobe не найдены");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = make_fixture(&tools, dir.path());
+    let (pixels, width, height) = extract_frame(&tools, &input, 0, 750, 160).unwrap();
+    assert_eq!((width, height), (160, 120));
+    assert_eq!(pixels.len(), 160 * 120 * 4);
+    assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[0] != p[1]));
+
+    let single = dir.path().join("single.wav");
+    let delayed = dir.path().join("delayed.wav");
+    let mixed = dir.path().join("mixed.wav");
+    extract_preview(&tools, &input, 1, 500, &single).unwrap();
+    extract_track_preview(&tools, &input, 1, 0, 250, 1.0, &delayed).unwrap();
+    extract_pair_preview(&tools, &input, 1, &input, 2, 0, 250, 1.0, &mixed).unwrap();
+    for file in [&single, &delayed, &mixed] {
+        let audio = probe::probe(file, &tools).unwrap();
+        let stream = &audio.streams[0];
+        assert_eq!(stream.sample_rate, Some(48000));
+        assert_eq!(stream.channels, Some(2));
+        assert!(audio.duration_ms.unwrap() >= 990);
+    }
+    let samples = std::fs::read(delayed).unwrap();
+    let start = samples.windows(4).position(|tag| tag == b"data").unwrap() + 8;
+    assert!(samples[start..start + 48000].iter().all(|&v| v == 0));
+    assert!(samples[start + 48000..].iter().any(|&v| v != 0));
+}
+
+#[test]
+fn tempo_and_waveform_roundtrip() {
+    let Some(tools) = tools() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let input = make_fixture(&tools, dir.path());
+    let info = probe::probe(&input, &tools).unwrap();
+    let wave =
+        trackcut_core::sync::waveform(&tools, &input, info.streams[1].ff_index.unwrap(), 500, 1000)
+            .unwrap();
+    assert!((190..=210).contains(&wave.len()) && wave.iter().any(|&v| v > 0.01));
+    let plan = ExtractPlan {
+        input,
+        output: dir.path().join("tempo.mka"),
+        tracks: vec![1],
+        container: ExtractContainer::Mka,
+        overwrite: true,
+        backend: None,
+    };
+    let export = |speed| {
+        trackcut_core::exec::export_tempo(
+            &info,
+            &plan,
+            speed,
+            &tools,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+    };
+    assert!(export(1.5).is_err());
+    export(1.2).unwrap();
+    let out = probe::probe(&plan.output, &tools).unwrap();
+    assert_eq!(out.streams.len(), 1);
+    assert!(out.streams[0].codec.to_lowercase().contains("flac"));
+    assert!(out.duration_ms.unwrap().abs_diff(3333) < 100);
+    assert!(export(1.2).is_err());
+}
+
+#[test]
+fn detects_progressive_drift_in_audio() {
+    let Some(tools) = tools() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    // A deterministic series of irregular pulses. Stretch the second audio by 0.3%.
+    let mut seed = 101u32;
+    let mut pcm = vec![0u8; 8000 * 2 * 80];
+    for chunk in pcm.chunks_mut(1600) {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if seed >> 31 == 1 {
+            for (i, sample) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                sample.copy_from_slice(
+                    &(if i % 20 < 10 { 12000i16 } else { -12000i16 }).to_le_bytes(),
+                );
+            }
+        }
+    }
+    let file = dir.path().join("in.pcm");
+    std::fs::write(&file, pcm).unwrap();
+    let make = |name: &str, rate: &str| {
+        let path = dir.path().join(name);
+        run(
+            &tools.ffmpeg().unwrap(),
+            &[
+                "-v",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                rate,
+                "-ac",
+                "1",
+                "-i",
+                file.to_str().unwrap(),
+                "-c:a",
+                "flac",
+                path.to_str().unwrap(),
+            ],
+        );
+        probe::probe(&path, &tools).unwrap()
+    };
+    let a = make("a.mka", "8000");
+    let b = make("b.mka", "7976");
+    let e = estimate_delay(&tools, &a, 0, &b, 0).unwrap();
+    assert_eq!(e.points.len(), 5);
+    assert!(
+        matches!(e.pattern,trackcut_core::sync::SyncPattern::Drift{tempo,offset_ms} if (tempo-1.003).abs()<0.0005 && offset_ms.abs()<25),
+        "{e:?}"
+    );
+}

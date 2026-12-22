@@ -10,7 +10,7 @@ use crate::tools::ToolPaths;
 /// а декодирование 120 секунд занимает доли секунды.
 const SAMPLE_RATE: u32 = 8_000;
 /// Шаг огибающей: 5 мс даёт точность сдвига ±5 мс — для синхронизации это с запасом.
-const HOP_MS: i64 = 5;
+pub const HOP_MS: i64 = 5;
 /// Сколько секунд сравнивать в одном окне.
 const WINDOW_MS: u64 = 60_000;
 /// Насколько далеко искать рассинхрон.
@@ -28,6 +28,68 @@ pub struct OffsetEstimate {
     pub windows_agree: usize,
     pub windows_total: usize,
     pub warnings: Vec<String>,
+    pub points: Vec<SyncPoint>,
+    pub pattern: SyncPattern,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SyncPoint {
+    pub time_ms: u64,
+    pub delay_ms: i64,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum SyncPattern {
+    #[default]
+    Uncertain,
+    Constant,
+    Drift {
+        tempo: f64,
+        offset_ms: i64,
+    },
+    PossibleEdit,
+}
+
+// По наклону прямой d(t) находим темп: время источника = t - d(t).
+// Прыжки сдвига нельзя исправлять равномерным растяжением.
+fn diagnose(points: &[SyncPoint]) -> SyncPattern {
+    let good: Vec<_> = points.iter().filter(|p| p.score >= 0.20).collect();
+    if good.is_empty() || good.len() * 2 <= points.len() {
+        return SyncPattern::Uncertain;
+    }
+    let n = good.len() as f64;
+    let x = good.iter().map(|p| p.time_ms as f64).sum::<f64>() / n;
+    let y = good.iter().map(|p| p.delay_ms as f64).sum::<f64>() / n;
+    if good.iter().all(|p| (p.delay_ms as f64 - y).abs() <= 50.) {
+        return SyncPattern::Constant;
+    }
+    if good.len() < 3 {
+        return SyncPattern::Uncertain;
+    }
+    let xx = good
+        .iter()
+        .map(|p| (p.time_ms as f64 - x).powi(2))
+        .sum::<f64>();
+    let xy = good
+        .iter()
+        .map(|p| (p.time_ms as f64 - x) * (p.delay_ms as f64 - y))
+        .sum::<f64>();
+    let slope = xy / xx;
+    let tempo = 1. - slope;
+    let offset = y - x * slope;
+    if (0.8..=1.25).contains(&tempo)
+        && good
+            .iter()
+            .all(|p| (p.delay_ms as f64 - offset - slope * p.time_ms as f64).abs() <= 35.)
+    {
+        SyncPattern::Drift {
+            tempo,
+            offset_ms: (offset / tempo).round() as i64,
+        }
+    } else {
+        SyncPattern::PossibleEdit
+    }
 }
 
 /// Сравнивает две дорожки по огибающей громкости и предлагает сдвиг.
@@ -74,10 +136,14 @@ pub fn estimate_delay(
         ));
     }
 
-    let window = WINDOW_MS.min(duration.saturating_sub(2_000)).max(10_000);
+    let window = if duration >= 60_000 {
+        (duration / 5).clamp(12_000, 30_000)
+    } else {
+        WINDOW_MS.min(duration.saturating_sub(2_000)).max(10_000)
+    };
     let starts = window_starts(duration, window);
 
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut candidates: Vec<SyncPoint> = Vec::new();
     let mut warnings = Vec::new();
 
     for start in &starts {
@@ -108,10 +174,10 @@ pub fn estimate_delay(
         let max_lag_frames = (MAX_LAG_MS / HOP_MS) as isize;
         let (lag, score) = best_lag(&extra_env, &main_env, max_lag_frames);
         if score.is_finite() {
-            candidates.push(Candidate {
+            candidates.push(SyncPoint {
                 delay_ms: lag as i64 * HOP_MS,
                 score,
-                start_ms: *start,
+                time_ms: *start + window / 2,
             });
         }
     }
@@ -122,11 +188,31 @@ pub fn estimate_delay(
         ));
     }
 
+    let points = candidates.clone();
+    let pattern = if points.len() * 2 <= starts.len() {
+        SyncPattern::Uncertain
+    } else {
+        diagnose(&points)
+    };
+    match pattern {
+        SyncPattern::Drift { tempo, offset_ms } => warnings.push(format!(
+            "Сдвиг меняется постепенно. Темп {:.5}%, остаточный сдвиг {offset_ms:+} мс",
+            tempo * 100.
+        )),
+        SyncPattern::PossibleEdit => {
+            warnings.push("Скачки сдвига: возможны монтажные отличия".into())
+        }
+        SyncPattern::Uncertain => warnings.push("Недостаточно согласованных измерений".into()),
+        SyncPattern::Constant => {}
+    }
+    if pattern == SyncPattern::Constant {
+        candidates.retain(|p| p.score >= 0.20);
+    }
     candidates.sort_by_key(|candidate| candidate.delay_ms);
     // Группируем окна, которые дали близкий сдвиг: так отсекаются случайные совпадения.
-    let mut best_cluster: Vec<&Candidate> = Vec::new();
+    let mut best_cluster: Vec<&SyncPoint> = Vec::new();
     for candidate in &candidates {
-        let mut cluster: Vec<&Candidate> = candidates
+        let mut cluster: Vec<&SyncPoint> = candidates
             .iter()
             .filter(|other| (other.delay_ms - candidate.delay_ms).abs() <= 60)
             .collect();
@@ -176,25 +262,25 @@ pub fn estimate_delay(
         score,
         windows_agree: best_cluster.len(),
         windows_total: starts.len(),
+        points,
+        pattern,
         warnings,
     })
 }
 
-struct Candidate {
-    delay_ms: i64,
-    score: f32,
-    #[allow(dead_code)]
-    start_ms: u64,
-}
-
-/// Три окна по ходу фильма — так видны и разные сцены, и общий сдвиг.
 fn window_starts(duration_ms: u64, window_ms: u64) -> Vec<u64> {
     let latest = duration_ms.saturating_sub(window_ms);
     // Места для разноса окон нет — сравниваем один фрагмент с начала.
     if latest < window_ms / 2 {
         return vec![0];
     }
-    let candidates = [latest / 4, latest / 2, latest.saturating_mul(3) / 4];
+    let candidates = [
+        0,
+        latest / 4,
+        latest / 2,
+        latest.saturating_mul(3) / 4,
+        latest,
+    ];
     let mut starts: Vec<u64> = Vec::new();
     for start in candidates {
         if !starts
@@ -220,7 +306,35 @@ fn variance(values: &[f32]) -> f32 {
 }
 
 /// Декодирует фрагмент в моно 8 кГц и превращает его в огибающую громкости.
+pub fn waveform(
+    tools: &ToolPaths,
+    file: &Path,
+    stream_index: usize,
+    start_ms: u64,
+    duration_ms: u64,
+) -> Result<Vec<f32>> {
+    decode_rms(
+        &tools.ffmpeg()?,
+        file,
+        stream_index,
+        start_ms,
+        duration_ms.clamp(5, 60000),
+    )
+}
+
 fn decode_envelope(
+    ffmpeg: &Path,
+    file: &Path,
+    stream_index: usize,
+    start_ms: u64,
+    duration_ms: u64,
+) -> Result<Vec<f32>> {
+    let mut data = decode_rms(ffmpeg, file, stream_index, start_ms, duration_ms)?;
+    center(&mut data);
+    Ok(data)
+}
+
+fn decode_rms(
     ffmpeg: &Path,
     file: &Path,
     stream_index: usize,
@@ -281,16 +395,19 @@ fn envelope(bytes: &[u8]) -> Vec<f32> {
         }
         result.push((sum / count.max(1) as f64).sqrt() as f32);
     }
+    result
+}
+
+fn center(result: &mut [f32]) {
     // Убираем постоянную составляющую, чтобы корреляция не ловила «общий фон».
     let mean = if result.is_empty() {
         0.0
     } else {
         result.iter().sum::<f32>() / result.len() as f32
     };
-    for value in &mut result {
+    for value in result {
         *value -= mean;
     }
-    result
 }
 
 // Энергия любого перекрытия вычисляется по двум значениям префиксной суммы.
@@ -431,7 +548,7 @@ mod tests {
     #[test]
     fn windows_are_spread_over_duration() {
         let starts = window_starts(3_600_000, 60_000);
-        assert_eq!(starts.len(), 3);
+        assert_eq!(starts.len(), 5);
         assert!(starts[0] < starts[1] && starts[1] < starts[2]);
         assert!(starts[2] + 60_000 <= 3_600_000);
     }
@@ -447,7 +564,47 @@ mod tests {
         for _ in 0..8_000 {
             bytes.extend_from_slice(&1000i16.to_le_bytes());
         }
-        let values = envelope(&bytes);
+        let mut values = envelope(&bytes);
+        center(&mut values);
         assert!(values.iter().all(|value| value.abs() < 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn classifies_shift_drift_and_edits() {
+        let series = |delays: [i64; 5]| {
+            delays
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| SyncPoint {
+                    time_ms: i as u64 * 100000,
+                    delay_ms: d,
+                    score: 0.9,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            diagnose(&series([100, 105, 100, 95, 100])),
+            SyncPattern::Constant
+        );
+        assert_eq!(
+            diagnose(&series([0, 0, 1000, 1000, 1000])),
+            SyncPattern::PossibleEdit
+        );
+        assert_eq!(
+            diagnose(&series([100, 0, -100, -200, -300])),
+            SyncPattern::Drift {
+                tempo: 1.001,
+                offset_ms: 100
+            }
+        );
+        let mut weak = series([100; 5]);
+        for p in &mut weak[..3] {
+            p.score = 0.05
+        }
+        assert_eq!(diagnose(&weak), SyncPattern::Uncertain);
     }
 }

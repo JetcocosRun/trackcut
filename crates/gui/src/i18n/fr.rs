@@ -1,6 +1,31 @@
 //! Français.
 
 lang_table! {
+    "Оценка размера недоступна" => "Estimation indisponible",
+    "Исключено дорожек" => "Pistes exclues",
+    "Без перекодирования" => "Sans réencodage",
+    "Перетащите нижнюю волну" => "Déplacez la forme d’onde du bas",
+    "Темп" => "Tempo",
+    "Сдвиг после экспорта" => "Décalage après export",
+    "Коррекция темпа · MKA / FLAC" => "Réglage du tempo · MKA / FLAC",
+    "Звук будет перекодирован. Добавьте MKA вместо исходной дорожки. Сдвиг задаётся отдельно." => "Le son sera réencodé. Remplacez la piste par le MKA. Réglez le décalage séparément.",
+    "Сохранить MKA" => "Enregistrer le MKA",
+    "Возможны монтажные отличия" => "Montages possiblement différents",
+    "Слабое совпадение" => "Faible correspondance",
+    "Постепенный рассинхрон" => "Dérive progressive",
+    "Проверять обновления при запуске" => "Vérifier les mises à jour au démarrage",
+    "Проверить обновления" => "Rechercher des mises à jour",
+    "Проверка обновлений…" => "Recherche de mises à jour…",
+    "Загрузка и проверка обновления…" => "Téléchargement et vérification…",
+    "Скачать обновление" => "Télécharger la mise à jour",
+    "Сохраните проект перед перезапуском." => "Enregistrez le projet avant de redémarrer.",
+    "Установить и перезапустить" => "Installer et redémarrer",
+    "Установлена последняя версия" => "Version à jour",
+    "Нет пакета для этой редакции" => "Aucun paquet pour cette édition",
+    "GitHub недоступен" => "GitHub inaccessible",
+    "Ошибка проверки SHA-256" => "Échec de vérification SHA-256",
+    "Ошибка обновления" => "Échec de la mise à jour",
+
     // Верхняя панель и общее
     "Добавить файлы" => "Ajouter des fichiers",
     "＋ Добавить файлы" => "＋ Ajouter des fichiers",
