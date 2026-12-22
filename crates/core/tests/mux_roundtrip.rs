@@ -181,6 +181,7 @@ fn removes_unwanted_audio_and_subtitles_without_reencoding() {
         container: OutputContainer::Mkv,
         keep,
         keep_chapters: true,
+        edits: Default::default(),
         keep_tags: true,
         keep_attachments: true,
         convert_subtitles_to_mov_text: false,
@@ -246,6 +247,7 @@ fn remuxes_to_mp4_with_ffmpeg() {
         container: OutputContainer::Mp4,
         keep,
         keep_chapters: false,
+        edits: Default::default(),
         keep_tags: true,
         keep_attachments: false,
         convert_subtitles_to_mov_text: false,
@@ -357,6 +359,7 @@ fn extracts_audio_then_attaches_it_to_another_file() {
         container: OutputContainer::Mkv,
         keep,
         keep_chapters: true,
+        edits: Default::default(),
         keep_tags: true,
         keep_attachments: true,
         convert_subtitles_to_mov_text: false,
@@ -775,4 +778,78 @@ fn detects_progressive_drift_in_audio() {
         matches!(e.pattern,trackcut_core::sync::SyncPattern::Drift{tempo,offset_ms} if (tempo-1.003).abs()<0.0005 && offset_ms.abs()<25),
         "{e:?}"
     );
+}
+
+#[test]
+fn edited_metadata_chapters_and_track_order() {
+    let Some(tools) = tools() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let input = make_fixture(&tools, dir.path());
+    let info = probe::probe(&input, &tools).unwrap();
+    let video = info
+        .streams
+        .iter()
+        .position(|s| s.kind == StreamKind::Video)
+        .unwrap();
+    let audio: Vec<_> = info
+        .streams
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s.kind == StreamKind::Audio).then_some(i))
+        .collect();
+    for (container, ext) in [(OutputContainer::Mkv, "mkv"), (OutputContainer::Mp4, "mp4")] {
+        let output = dir.path().join(format!("edited.{ext}"));
+        let mut plan = MuxPlan::keep_all(&info, output.clone(), container);
+        plan.keep = [video, audio[1], audio[0]]
+            .into_iter()
+            .map(KeepTrack::new)
+            .collect();
+        plan.edits.title = Some("Серия & 2".into());
+        plan.edits.tags = Some(vec![("ARTIST".into(), "A & B".into())]);
+        plan.edits.tracks.insert(
+            audio[1],
+            trackcut_core::editing::TrackEdit {
+                title: Some("Дубляж".into()),
+                language: Some("ita".into()),
+            },
+        );
+        plan.edits.chapters = Some(vec![
+            trackcut_core::model::Chapter::new(0, None, Some("A & <B>".into())),
+            trackcut_core::model::Chapter::new(1250, None, Some("Финал".into())),
+        ]);
+        run_mux(
+            &info,
+            &plan,
+            &tools,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap();
+        let out = probe::probe(&output, &tools).unwrap();
+        for (key, value) in [("title", "Серия & 2"), ("artist", "A & B")] {
+            assert!(
+                out.tags
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value),
+                "{ext}: {:?}",
+                out.tags
+            );
+        }
+        let audios: Vec<_> = out
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Audio)
+            .collect();
+        assert_eq!(audios[0].language.as_deref(), Some("ita"));
+        assert_eq!(audios[1].language, info.streams[audio[0]].language);
+        assert!(
+            audios[0].title.as_deref() == Some("Дубляж")
+                || audios[0].tags.values().any(|v| v == "Дубляж"),
+            "{ext} {:?}",
+            audios[0]
+        );
+        assert_eq!(out.chapters.len(), 2);
+        assert_eq!(out.chapters[0].title.as_deref(), Some("A & <B>"));
+        assert_eq!(out.chapters[1].start_ms, 1250);
+    }
 }

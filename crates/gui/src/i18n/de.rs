@@ -1,6 +1,15 @@
 //! Deutsch.
 
 lang_table! {
+    "Перетащите для изменения порядка" => "Zum Sortieren ziehen",
+    "Добавить главу" => "Kapitel hinzufügen",
+    "Сбросить" => "Zurücksetzen",
+    "Экспорт XML…" => "XML exportieren…",
+    "Теги контейнера" => "Container-Tags",
+    "Добавить тег" => "Tag hinzufügen",
+    "Ручной порядок" => "Manuelle Reihenfolge",
+    "Перетащите дорожку за ≡ для изменения порядка" => "Zum Sortieren der Spuren an ≡ ziehen",
+    "Исходный файл защищён" => "Quelldatei ist geschützt",
     "Состав дорожек изменился. Проверьте выбор." => "Spuren geändert. Auswahl prüfen.",
     "Пресеты сериалов…" => "Serienvorlagen…",
     "Мои пресеты" => "Meine Vorlagen",

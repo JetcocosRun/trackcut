@@ -1,6 +1,15 @@
 //! English.
 
 lang_table! {
+    "Перетащите для изменения порядка" => "Drag to reorder",
+    "Добавить главу" => "Add chapter",
+    "Сбросить" => "Reset",
+    "Экспорт XML…" => "Export XML…",
+    "Теги контейнера" => "Container tags",
+    "Добавить тег" => "Add tag",
+    "Ручной порядок" => "Manual order",
+    "Перетащите дорожку за ≡ для изменения порядка" => "Drag ≡ to change the output track order",
+    "Исходный файл защищён" => "Source file is protected",
     "Состав дорожек изменился. Проверьте выбор." => "Tracks have changed. Review your selection.",
     "Пресеты сериалов…" => "Series presets…",
     "Мои пресеты" => "My presets",

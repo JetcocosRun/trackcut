@@ -24,6 +24,13 @@ impl ProjectFile {
             return false;
         };
         let n = info.streams.len();
+        if !self.order.is_empty() {
+            let mut ids = self.order.clone();
+            ids.sort_unstable();
+            if !ids.into_iter().eq(0..n) {
+                return false;
+            }
+        }
         [
             self.keep.len(),
             self.default_flag.len(),
@@ -82,6 +89,8 @@ impl App {
                     }
                 }
                 ProjectFile {
+                    edits: entry.edits.clone(),
+                    order: entry.order.clone(),
                     streams: entry
                         .info
                         .iter()
@@ -108,7 +117,7 @@ impl App {
             })
             .collect();
         Project {
-            version: 2,
+            version: 3,
             files,
             options: Some(Options::from_app(self)),
         }
@@ -301,7 +310,7 @@ impl Options {
 }
 impl Project {
     fn validate(&self, lang: Lang) -> Result<(), String> {
-        if self.version > 2 || (self.version == 2 && self.options.is_none()) {
+        if self.version > 3 || (self.version >= 2 && self.options.is_none()) {
             return Err(format!(
                 "{} · v{}",
                 tr(lang, "Проект TrackCut"),
@@ -401,6 +410,20 @@ mod tests {
         let mut entry = FileEntry::new(file.clone());
         entry.info = Some(probe::probe(&file, &app.tools).unwrap());
         entry.reset_flags();
+        entry.order.swap(1, 2);
+        entry.edits.chapters = Some(vec![trackcut_core::model::Chapter::new(
+            0,
+            None,
+            Some("Вступление".into()),
+        )]);
+        entry.edits.tracks.insert(
+            1,
+            trackcut_core::editing::TrackEdit {
+                title: Some("Озвучка".into()),
+                language: Some("rus".into()),
+            },
+        );
+        entry.edits.title = Some("Серия".into());
         entry.keep[2] = false;
         entry.keep_delay[1] = -250;
         entry.default_flag[1] = true;

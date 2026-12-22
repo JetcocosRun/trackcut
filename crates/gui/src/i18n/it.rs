@@ -1,6 +1,15 @@
 //! Italiano.
 
 lang_table! {
+    "Перетащите для изменения порядка" => "Trascina per riordinare",
+    "Добавить главу" => "Aggiungi capitolo",
+    "Сбросить" => "Ripristina",
+    "Экспорт XML…" => "Esporta XML…",
+    "Теги контейнера" => "Tag del contenitore",
+    "Добавить тег" => "Aggiungi tag",
+    "Ручной порядок" => "Ordine manuale",
+    "Перетащите дорожку за ≡ для изменения порядка" => "Trascina ≡ per riordinare le tracce",
+    "Исходный файл защищён" => "Il file sorgente è protetto",
     "Состав дорожек изменился. Проверьте выбор." => "Le tracce sono cambiate. Controlla la selezione.",
     "Пресеты сериалов…" => "Preimpostazioni serie…",
     "Мои пресеты" => "Le mie preimpostazioni",

@@ -1,9 +1,11 @@
 mod alignment;
+mod editor;
 mod player;
 mod project;
 mod savings;
 pub(crate) mod series;
 mod sorting;
+mod subtitles;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +46,7 @@ const PRIMARY: Color32 = Color32::from_rgb(48, 101, 212);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTab {
     Tracks,
+    Tags,
     Chapters,
     External,
     Append,
@@ -141,6 +144,10 @@ struct ExtraPick {
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
     #[serde(default)]
+    order: Vec<usize>,
+    #[serde(default)]
+    edits: trackcut_core::editing::Edits,
+    #[serde(default)]
     streams: Vec<project::TrackId>,
     path: String,
     #[serde(default = "default_true")]
@@ -189,6 +196,8 @@ fn default_true() -> bool {
 }
 
 struct FileEntry {
+    order: Vec<usize>,
+    edits: trackcut_core::editing::Edits,
     review: bool,
     path: PathBuf,
     info: Option<MediaInfo>,
@@ -214,6 +223,8 @@ impl FileEntry {
             path,
             info: None,
             error: None,
+            order: Vec::new(),
+            edits: Default::default(),
             review: false,
             probing: true,
             include: true,
@@ -239,6 +250,7 @@ impl FileEntry {
             .collect();
         self.default_flag = info.streams.iter().map(|stream| stream.default).collect();
         self.forced_flag = info.streams.iter().map(|stream| stream.forced).collect();
+        self.order = (0..info.streams.len()).collect();
         self.keep_delay = vec![0; info.streams.len()];
     }
 
@@ -340,7 +352,7 @@ enum JobOp {
     },
     Mux {
         info: MediaInfo,
-        plan: MuxPlan,
+        plan: Box<MuxPlan>,
     },
     Extract {
         info: MediaInfo,
@@ -661,6 +673,10 @@ impl App {
                         entry.review = !file.matches(entry);
                         entry.include = file.include && !entry.review;
                         if !entry.review {
+                            if !file.order.is_empty() {
+                                entry.order = file.order;
+                            }
+                            entry.edits = file.edits;
                             if file.keep.len() == entry.keep.len() {
                                 entry.keep = file.keep;
                             }
@@ -1029,12 +1045,11 @@ impl App {
             let Some(info) = entry.info.clone() else {
                 continue;
             };
-            let kept: Vec<usize> = info
-                .streams
+            let kept: Vec<usize> = entry
+                .order
                 .iter()
-                .enumerate()
-                .filter(|(uid, _)| entry.keep.get(*uid).copied().unwrap_or(false))
-                .map(|(uid, _)| uid)
+                .copied()
+                .filter(|&uid| entry.keep[uid])
                 .collect();
             if kept.is_empty() {
                 continue;
@@ -1088,13 +1103,14 @@ impl App {
                 container,
                 keep,
                 keep_chapters: self.keep_chapters,
+                edits: entry.edits.clone(),
                 keep_tags: self.keep_tags,
                 keep_attachments: self.keep_attachments,
                 convert_subtitles_to_mov_text: self.mov_text,
                 overwrite: self.overwrite,
                 backend: None,
                 extras,
-                chapters_file: entry.chapters_file.clone(),
+                chapters_file: entry.chapters_file.clone().filter(|_| self.keep_chapters),
                 split: split.clone(),
                 append: entry.append.clone(),
             };
@@ -1103,7 +1119,10 @@ impl App {
             jobs.push(Job {
                 file_index,
                 label: entry.name(),
-                op: JobOp::Mux { info, plan },
+                op: JobOp::Mux {
+                    info,
+                    plan: Box::new(plan),
+                },
             });
         }
 
@@ -2227,7 +2246,9 @@ impl App {
             }
         };
         if let Some(entry) = self.files.get_mut(self.selected) {
+            entry.edits.chapters = None;
             entry.chapters_file = Some(xml);
+            self.keep_chapters = true;
             entry.chapters_label = Some(label);
         }
         self.status = format!("{}: {}", tr(self.lang, "Главы из"), path.display());
@@ -3183,6 +3204,7 @@ impl App {
             let mut apply_all = false;
             let mut chapters_pick = false;
             let mut chapters_clear = false;
+            let mut export_xml=None;
             let mut append_pick = false;
             let mut append_remove: Option<usize> = None;
 
@@ -3261,7 +3283,8 @@ impl App {
                     }
                     for (tab, label, count) in [
                         (WorkspaceTab::Tracks, "Дорожки", info.streams.len()),
-                        (WorkspaceTab::Chapters, "Главы", info.chapters.len()),
+                        (WorkspaceTab::Chapters, "Главы", entry.edits.chapters.as_ref().map_or(info.chapters.len(),Vec::len)),
+                        (WorkspaceTab::Tags, "Теги", 0),
                         (WorkspaceTab::External, "Дорожки из других файлов", entry.extras.iter().map(|e| e.tracks.len()).sum()),
                         (WorkspaceTab::Append, "Склейка (append)", entry.append.len()),
                     ] {
@@ -3277,13 +3300,7 @@ impl App {
                     WorkspaceTab::Chapters => {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(tr(self.lang, "Главы")).strong());
-                            if info.chapters_count > 0 {
-                                ui.label(
-                                    RichText::new(format!("{}", info.chapters_count))
-                                        .color(MUTED)
-                                        .small(),
-                                );
-                            }
+                            ui.checkbox(&mut self.keep_chapters, tr(self.lang, "Сохранять главы"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(file) = &entry.chapters_file {
                                     if ui
@@ -3316,48 +3333,12 @@ impl App {
                                 }
                             });
                         });
-                        if info.chapters.is_empty() {
-                            ui.label(
-                                RichText::new(if info.chapters_count > 0 {
-                                    tr(
-                                        self.lang,
-                                        "Список глав не прочитан — mkvmerge скопирует их как есть.",
-                                    )
-                                } else {
-                                    tr(
-                                        self.lang,
-                                        "Глав нет. Можно импортировать из другого файла.",
-                                    )
-                                })
-                                .small()
-                                .color(MUTED),
-                            );
-                        } else {
-                            egui::CollapsingHeader::new(format!(
-                                "{} ({})",
-                                tr(self.lang, "Список глав"),
-                                info.chapters.len()
-                            ))
-                                .id_salt("chapters")
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("chapters_scroll")
-                                        .max_height(ui.available_height())
-                                        .show(ui, |ui| {
-                                            for (index, chapter) in info.chapters.iter().enumerate() {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:>2}. {}",
-                                                        index + 1,
-                                                        chapter.label()
-                                                    ))
-                                                    .small(),
-                                                );
-                                            }
-                                        });
-                                });
+                        if entry.chapters_file.is_none() {
+                            ui.add_enabled_ui(!busy, |ui| editor::chapters(ui, info, &mut entry.edits, self.lang, &mut export_xml));
                         }
+                    }
+                    WorkspaceTab::Tags => {
+                        ui.add_enabled_ui(!busy, |ui| editor::tags(ui,info,&mut entry.edits,self.lang));
                     }
                     WorkspaceTab::External => {
                         ui.horizontal(|ui| {
@@ -3624,6 +3605,16 @@ impl App {
                             }
                         });
 
+                        ui.horizontal_wrapped(|ui| {
+                            if self.sort != 0 {
+                                if ui.button(tr(self.lang, "Ручной порядок")).clicked() { self.sort=0; }
+                            } else {
+                                ui.small(tr(self.lang, "Перетащите дорожку за ≡ для изменения порядка"));
+                            }
+                            if !entry.order.iter().copied().eq(0..info.streams.len()) && ui.small_button(tr(self.lang, "Сбросить")).clicked(){
+                                entry.order=(0..info.streams.len()).collect();
+                            }
+                        });
                         let filter = self.filter.trim().to_lowercase();
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             let table_height = (ui.available_height() - 30.).max(70.);
@@ -3640,7 +3631,10 @@ impl App {
                                         .spacing([column_gap, 5.0])
                                         .show(ui, |ui| {
                                             sorting::headers(ui, self.lang, &mut self.sort);
-                                            for uid in sorting::order(info, [&entry.keep, &entry.default_flag, &entry.forced_flag], self.lang, self.sort) {
+                                            let rows=if self.sort==0 {entry.order.clone()} else {
+                                                sorting::order(info, [&entry.keep, &entry.default_flag, &entry.forced_flag], self.lang, self.sort)
+                                            };
+                                            for uid in rows {
                                                 let stream = &info.streams[uid];
                                                 let haystack = format!(
                                                     "{} {} {} {}",
@@ -3673,11 +3667,7 @@ impl App {
                                                     .small(),
                                                 );
 
-                                                ui.label(
-                                                    RichText::new(format!("{}", uid + 1))
-                                                        .small()
-                                                        .color(MUTED),
-                                                );
+                                                editor::handle(ui, &mut entry.order, uid, !busy && self.sort==0, self.lang);
 
                                                 ui.label(stream.codec_display());
 
@@ -3858,6 +3848,13 @@ impl App {
                 }
             }
 
+            if let Some(xml)=export_xml {
+                if let Some(path)=rfd::FileDialog::new().add_filter("XML",&["xml"]).set_file_name("chapters.xml").save_file(){
+                    let protected=self.source_paths().any(|p|paths_equal(p,&path));
+                    if protected {self.status=tr(self.lang,"Исходный файл защищён").to_owned();}
+                    else {self.status=match std::fs::write(&path,xml){Ok(())=>path.display().to_string(),Err(e)=>e.to_string()};}
+                }
+            }
             if let Some(preset) = preset_action {
                 self.apply_preset(preset);
             }

@@ -1,6 +1,15 @@
 //! Español.
 
 lang_table! {
+    "Перетащите для изменения порядка" => "Arrastra para reordenar",
+    "Добавить главу" => "Añadir capítulo",
+    "Сбросить" => "Restablecer",
+    "Экспорт XML…" => "Exportar XML…",
+    "Теги контейнера" => "Etiquetas del contenedor",
+    "Добавить тег" => "Añadir etiqueta",
+    "Ручной порядок" => "Orden manual",
+    "Перетащите дорожку за ≡ для изменения порядка" => "Arrastra ≡ para cambiar el orden de las pistas",
+    "Исходный файл защищён" => "El archivo de origen está protegido",
     "Состав дорожек изменился. Проверьте выбор." => "Las pistas han cambiado. Revisa la selección.",
     "Пресеты сериалов…" => "Ajustes para series…",
     "Мои пресеты" => "Mis ajustes",

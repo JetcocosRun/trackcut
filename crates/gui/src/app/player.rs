@@ -152,6 +152,7 @@ pub(super) struct Player {
     decoder: VideoDecoder,
     size: [usize; 2],
     fps: f64,
+    subtitles: subtitles::Subtitles,
     tracks: Vec<(Option<usize>, String)>,
     selected: usize,
     duration: Option<u64>,
@@ -217,6 +218,7 @@ impl Player {
                 .filter(|v| v.is_finite() && *v > 0.)
                 .unwrap_or(25.)
                 .clamp(1., 60.),
+            subtitles: subtitles::Subtitles::new(info, lang),
             tracks,
             selected,
             duration: info.duration_ms.filter(|&v| v > 0),
@@ -468,6 +470,7 @@ impl Player {
                             ui.selectable_value(&mut self.selected, i, label);
                         }
                     });
+                self.subtitles.controls(ui, lang, &self.tools, &self.path);
             });
             ui.add_space(6.);
         });
@@ -483,6 +486,11 @@ impl Player {
                         egui::Rect::from_center_size(rect.center(), size * scale),
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                         Color32::WHITE,
+                    );
+                    self.subtitles.draw(
+                        ui,
+                        egui::Rect::from_center_size(rect.center(), size * scale),
+                        self.position,
                     );
                 }
                 if self.frame == 0 && self.frames.is_some() {

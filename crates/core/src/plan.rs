@@ -229,6 +229,8 @@ pub struct MuxPlan {
     pub container: OutputContainer,
     pub keep: Vec<KeepTrack>,
     pub keep_chapters: bool,
+    #[serde(default)]
+    pub edits: crate::editing::Edits,
     pub keep_tags: bool,
     pub keep_attachments: bool,
     #[serde(default)]
@@ -265,6 +267,7 @@ impl MuxPlan {
                 .map(|(uid, _)| KeepTrack::new(uid))
                 .collect(),
             keep_chapters: true,
+            edits: Default::default(),
             keep_tags: true,
             keep_attachments: true,
             convert_subtitles_to_mov_text: false,
@@ -311,6 +314,7 @@ pub struct CommandSpec {
 
 #[derive(Debug, Clone)]
 pub struct PreparedCommand {
+    pub(crate) _sidecars: crate::editing::Sidecars,
     pub spec: CommandSpec,
     pub warnings: Vec<String>,
 }
@@ -322,10 +326,11 @@ pub fn prepare(info: &MediaInfo, plan: &MuxPlan, tools: &ToolPaths) -> Result<Pr
     let output_final = plan.output.clone();
     let output_part = part_path(&output_final, plan.container.extension());
 
+    let mut sidecars = crate::editing::Sidecars::default();
     let spec = match backend {
         Backend::Mkvmerge => {
             let program = tools.mkvmerge()?;
-            let args = mkvmerge_args(info, plan, &output_part);
+            let args = mkvmerge_args(info, plan, &output_part, &mut sidecars)?;
             CommandSpec {
                 backend,
                 program,
@@ -337,7 +342,7 @@ pub fn prepare(info: &MediaInfo, plan: &MuxPlan, tools: &ToolPaths) -> Result<Pr
         }
         Backend::Ffmpeg => {
             let program = tools.ffmpeg()?;
-            let args = ffmpeg_args(info, plan, &output_part)?;
+            let args = ffmpeg_args(info, plan, &output_part, &mut sidecars)?;
             CommandSpec {
                 backend,
                 program,
@@ -349,7 +354,11 @@ pub fn prepare(info: &MediaInfo, plan: &MuxPlan, tools: &ToolPaths) -> Result<Pr
         }
     };
 
-    Ok(PreparedCommand { spec, warnings })
+    Ok(PreparedCommand {
+        spec,
+        warnings,
+        _sidecars: sidecars,
+    })
 }
 
 fn resolve_backend(
@@ -434,6 +443,7 @@ fn resolve_backend(
 
 /// Возвращает предупреждения или ошибку, если план невыполним.
 pub fn validate(info: &MediaInfo, plan: &MuxPlan) -> Result<Vec<String>> {
+    plan.edits.validate(info)?;
     if plan.keep.is_empty() {
         return Err(Error::InvalidPlan(
             "не выбрано ни одной дорожки — удалять нечего".to_string(),
@@ -699,13 +709,27 @@ fn webm_compatible(stream: &StreamInfo) -> bool {
     }
 }
 
-fn mkvmerge_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<OsString> {
+fn mkvmerge_args(
+    info: &MediaInfo,
+    plan: &MuxPlan,
+    output_part: &Path,
+    sidecars: &mut crate::editing::Sidecars,
+) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
     args.push("--gui-mode".into());
     args.push("-o".into());
     args.push(output_part.into());
 
     let kept = plan.kept_streams(info);
+    let order = kept
+        .iter()
+        .filter_map(|s| s.mkv_id)
+        .map(|id| format!("0:{id}"))
+        .collect::<Vec<_>>();
+    if !order.is_empty() {
+        args.extend(["--track-order".into(), order.join(",").into()]);
+    }
+    plan.edits.mkv(info, plan, sidecars, &mut args)?;
     let ids_for = |kind: StreamKind| -> Vec<String> {
         kept.iter()
             .filter(|stream| stream.kind == kind)
@@ -738,7 +762,7 @@ fn mkvmerge_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<Os
     }
     args.push("-B".into());
 
-    if !plan.keep_chapters || plan.chapters_file.is_some() {
+    if !plan.keep_chapters || plan.chapters_file.is_some() || plan.edits.chapters.is_some() {
         args.push("--no-chapters".into());
     }
     if !plan.keep_tags {
@@ -853,7 +877,7 @@ fn mkvmerge_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Vec<Os
         args.push(extra.info.path.clone().into_os_string());
     }
 
-    args
+    Ok(args)
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -873,7 +897,12 @@ pub(crate) fn ffmpeg_index(stream: &StreamInfo) -> Result<usize> {
     })
 }
 
-fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Result<Vec<OsString>> {
+fn ffmpeg_args(
+    info: &MediaInfo,
+    plan: &MuxPlan,
+    output_part: &Path,
+    sidecars: &mut crate::editing::Sidecars,
+) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostdin".into(),
@@ -929,6 +958,9 @@ fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Result<V
             maps.push(flags.into());
         }
     }
+    let chapter_input = plan
+        .edits
+        .ffmpeg(info, plan, sidecars, &mut args, inputs.len())?;
     args.extend(maps);
 
     args.push("-c".into());
@@ -944,11 +976,23 @@ fn ffmpeg_args(info: &MediaInfo, plan: &MuxPlan, output_part: &Path) -> Result<V
 
     args.push("-map_chapters".into());
     let copy_chapters = plan.keep_chapters && info.chapters_count > 0;
-    args.push(if copy_chapters { "0" } else { "-1" }.into());
+    args.push(
+        chapter_input
+            .unwrap_or(if copy_chapters { 0 } else { -1 })
+            .to_string()
+            .into(),
+    );
 
     if plan.container.is_mp4_family() {
         args.push("-movflags".into());
-        args.push("+faststart".into());
+        args.push(
+            if plan.edits.tags.is_some() {
+                "+faststart+use_metadata_tags"
+            } else {
+                "+faststart"
+            }
+            .into(),
+        );
     }
 
     args.push("-progress".into());
@@ -1116,6 +1160,7 @@ mod tests {
             container,
             keep: keep.into_iter().map(KeepTrack::new).collect(),
             keep_chapters: true,
+            edits: Default::default(),
             keep_tags: true,
             keep_attachments: true,
             convert_subtitles_to_mov_text: false,

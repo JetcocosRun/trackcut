@@ -663,6 +663,7 @@ fn cmd_mux(
         container,
         keep: selected,
         keep_chapters: !no_chapters,
+        edits: Default::default(),
         keep_tags: !no_tags,
         keep_attachments: !no_attachments,
         convert_subtitles_to_mov_text: mov_text,

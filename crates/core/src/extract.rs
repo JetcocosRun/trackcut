@@ -105,6 +105,7 @@ pub fn prepare_extract(
     };
 
     Ok(PreparedCommand {
+        _sidecars: Default::default(),
         spec: CommandSpec {
             backend,
             program,
