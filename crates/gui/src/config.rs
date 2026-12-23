@@ -25,8 +25,12 @@ impl Acceleration {
     ) -> trackcut_core::preview::VideoDecoder {
         use trackcut_core::preview::VideoDecoder;
         let large = resolution.is_some_and(|(w, h)| w.max(h) >= 3840 || w.min(h) >= 2160);
-        if cfg!(windows) && (self == Self::Gpu || (self == Self::Auto && playing && large)) {
-            VideoDecoder::D3d11va
+        if self == Self::Gpu || (self == Self::Auto && playing && large) {
+            match std::env::consts::OS {
+                "windows" => VideoDecoder::D3d11va,
+                "linux" => VideoDecoder::Vaapi,
+                _ => VideoDecoder::Cpu,
+            }
         } else {
             VideoDecoder::Cpu
         }
@@ -236,6 +240,12 @@ pub fn config_file() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    #[cfg(not(target_os = "linux"))]
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
@@ -297,6 +307,13 @@ mod acceleration_tests {
         if cfg!(windows) {
             assert_eq!(Auto.decoder(uhd, true), D3d11va);
             assert_eq!(Gpu.decoder(None, false), D3d11va);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use trackcut_core::preview::VideoDecoder::Vaapi;
+            assert_eq!(Auto.decoder(uhd, true), Vaapi);
+            assert_eq!(Gpu.decoder(None, false), Vaapi);
+            assert_eq!(Vaapi.attempts().collect::<Vec<_>>(), [Vaapi, Software]);
         }
         assert_eq!(D3d11va.attempts().collect::<Vec<_>>(), [D3d11va, Software]);
         assert_eq!(Software.attempts().collect::<Vec<_>>(), [Software]);

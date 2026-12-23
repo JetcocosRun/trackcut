@@ -331,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_preference_delivers_segment_even_without_d3d11va() {
+    fn gpu_preference_delivers_segment_even_without_hardware() {
         let tools = ToolPaths::detect();
         if tools.ffmpeg.is_none() {
             return;
@@ -339,7 +339,11 @@ mod tests {
         let input = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo/sample.mkv");
         let (tx, rx) = std::sync::mpsc::channel();
         let _stop = start_video_segment(
-            VideoDecoder::D3d11va,
+            if cfg!(target_os = "linux") {
+                VideoDecoder::Vaapi
+            } else {
+                VideoDecoder::D3d11va
+            },
             tools,
             input,
             0,

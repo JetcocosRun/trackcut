@@ -126,11 +126,12 @@ pub fn preview_start_ms(duration_ms: Option<u64>) -> u64 {
 pub enum VideoDecoder {
     Cpu,
     D3d11va,
+    Vaapi,
 }
 
 impl VideoDecoder {
     pub fn attempts(self) -> impl Iterator<Item = Self> {
-        std::iter::once(self).chain((self == Self::D3d11va).then_some(Self::Cpu))
+        std::iter::once(self).chain((self != Self::Cpu).then_some(Self::Cpu))
     }
 
     pub fn input_args(self) -> &'static [&'static str] {
@@ -145,6 +146,7 @@ impl VideoDecoder {
                 "-filter_threads",
                 "4",
             ],
+            Self::Vaapi => &["-hwaccel", "vaapi", "-filter_threads", "4"],
             Self::Cpu => &[],
         }
     }
@@ -161,7 +163,7 @@ pub fn extract_frame(
     extract_frame_with_decoder(tools, input, ff_index, at_ms, width, VideoDecoder::Cpu)
 }
 
-/// Повторяем запрос на CPU, если драйвер или кодек не поддерживают D3D11VA.
+/// Повторяем запрос на CPU, если драйвер или кодек не поддерживают аппаратное декодирование.
 pub fn extract_frame_with_decoder(
     tools: &ToolPaths,
     input: &Path,
@@ -172,8 +174,8 @@ pub fn extract_frame_with_decoder(
 ) -> Result<(Vec<u8>, u32, u32)> {
     let result = decode_frame(tools, input, ff_index, at_ms, width, preferred);
     match (preferred, result) {
-        (VideoDecoder::D3d11va, Err(err)) => {
-            tracing::debug!("D3D11VA: {err}, retrying on CPU");
+        (decoder, Err(err)) if decoder != VideoDecoder::Cpu => {
+            tracing::debug!("{decoder:?}: {err}, retrying on CPU");
             decode_frame(tools, input, ff_index, at_ms, width, VideoDecoder::Cpu)
         }
         (_, result) => result,

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TrackCut
+Comment=Edit audio and subtitle tracks without re-encoding
+Comment[ru]=Редактирование аудиодорожек и субтитров без перекодирования
+Exec=trackcut %F
+Icon=trackcut
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/x-matroska;video/mp4;video/webm;video/quicktime;video/x-msvideo;video/mp2t;application/x-trackcut;
+StartupWMClass=trackcut

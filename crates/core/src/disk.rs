@@ -4,8 +4,7 @@
 //! что на целевом диске может не хватить места под результат.
 //!
 //! На Windows объём запрашивается напрямую у `GetDiskFreeSpaceExW` через FFI:
-//! без новых зависимостей и без вызовов внешних утилит. На остальных
-//! платформах функция честно возвращает `None` — там своих средств нет.
+//! на Linux используется statvfs с учётом зарезервированных блоков.
 
 use std::path::Path;
 
@@ -36,7 +35,15 @@ fn volume_info(path: &Path) -> Option<VolumeInfo> {
         let dir = existing_dir(path)?;
         windows::volume_info(&dir)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let stats = rustix::fs::statvfs(existing_dir(path)?).ok()?;
+        Some(VolumeInfo {
+            free: stats.f_bavail.checked_mul(stats.f_frsize)?,
+            total: stats.f_blocks.checked_mul(stats.f_frsize)?,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = path;
         None
@@ -47,7 +54,7 @@ fn volume_info(path: &Path) -> Option<VolumeInfo> {
 ///
 /// Путь может указывать на ещё не созданный файл или каталог — тогда место
 /// считается по тому диску, где он появится.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn existing_dir(path: &Path) -> Option<std::path::PathBuf> {
     let mut current = if path.is_absolute() {
         path.to_path_buf()
@@ -147,7 +154,7 @@ mod windows {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn temp_dir_has_free_space() {
         let free = free_bytes(&std::env::temp_dir());
@@ -157,7 +164,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn total_is_at_least_free() {
         let dir = std::env::temp_dir();
@@ -167,7 +174,7 @@ mod tests {
         assert!(total > 0);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn missing_path_uses_parent() {
         let dir = std::env::temp_dir().join(format!(
@@ -183,7 +190,7 @@ mod tests {
         assert!(total_bytes(&dir).is_some());
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn other_platforms_have_nothing() {
         let dir = std::env::temp_dir();

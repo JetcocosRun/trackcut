@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-trackcut">
+    <comment>TrackCut project</comment>
+    <comment xml:lang="ru">Проект TrackCut</comment>
+    <glob pattern="*.trackcut"/>
+    <icon name="trackcut"/>
+  </mime-type>
+</mime-info>

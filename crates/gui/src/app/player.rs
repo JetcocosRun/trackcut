@@ -361,7 +361,7 @@ impl Player {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    if self.frame == 0 && matches!(self.decoder, VideoDecoder::D3d11va) {
+                    if self.frame == 0 && self.decoder != VideoDecoder::Cpu {
                         self.decoder = VideoDecoder::Cpu;
                         self.restart(self.base);
                         return;

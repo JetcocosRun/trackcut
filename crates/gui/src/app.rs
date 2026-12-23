@@ -462,11 +462,13 @@ impl App {
         trackcut_core::chapters::cleanup_temp();
 
         let mut app = Self::with_settings(cfg, ToolPaths::detect());
-        if let Some(arg) = std::env::args().nth(1) {
-            let path = PathBuf::from(arg);
-            if path.is_file() {
-                app.open_inputs(vec![path]);
-            }
+        let paths: Vec<_> = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect();
+        if !paths.is_empty() {
+            app.open_inputs(paths);
         }
         app
     }
@@ -3094,38 +3096,41 @@ impl App {
                     );
                     ui.add_space(2.0);
                     self.project_buttons(ui);
-                    if cfg!(windows) {
+                    if cfg!(any(windows, target_os = "linux")) {
                         use config::Acceleration;
+                        let gpu = if cfg!(windows) { "GPU · D3D11VA" } else { "GPU · VA-API" };
                         ui.label(tr(self.lang, "Декодирование видео в предпросмотре"));
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Auto, tr(self.lang, "Авто"));
-                            ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Gpu, "GPU · D3D11VA");
+                            ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Gpu, gpu);
                             ui.selectable_value(&mut self.cfg.acceleration, Acceleration::Cpu, "CPU");
                         });
                         ui.small(tr(self.lang, "Авто включает GPU для воспроизведения 4K и выше. При ошибке запуска используется CPU."));
-                        self.updater.settings(ui, self.lang, &mut self.cfg.auto_update);
                     }
-                    let installed = *self.shell_menu.get_or_insert_with(shell_menu_installed);
-                    let label = if installed {
-                        tr(self.lang, "Убрать из меню Проводника")
-                    } else {
-                        tr(self.lang, "Добавить в меню Проводника")
-                    };
-                    if ui.button(label).clicked() {
-                        let install = !installed;
-                        self.status = match shell_menu_apply(
-                            install,
-                            tr(self.lang, "Открыть в TrackCut"),
-                        ) {
-                            Ok(()) => {
-                                self.shell_menu = Some(install);
-                                tr(self.lang, "Меню Проводника обновлено").to_string()
-                            }
-                            Err(err) => format!(
-                                "{}: {err}",
-                                tr(self.lang, "Не удалось обновить меню Проводника")
-                            ),
+                    if cfg!(windows) {
+                        self.updater.settings(ui, self.lang, &mut self.cfg.auto_update);
+                        let installed = *self.shell_menu.get_or_insert_with(shell_menu_installed);
+                        let label = if installed {
+                            tr(self.lang, "Убрать из меню Проводника")
+                        } else {
+                            tr(self.lang, "Добавить в меню Проводника")
                         };
+                        if ui.button(label).clicked() {
+                            let install = !installed;
+                            self.status = match shell_menu_apply(
+                                install,
+                                tr(self.lang, "Открыть в TrackCut"),
+                            ) {
+                                Ok(()) => {
+                                    self.shell_menu = Some(install);
+                                    tr(self.lang, "Меню Проводника обновлено").to_string()
+                                }
+                                Err(err) => format!(
+                                    "{}: {err}",
+                                    tr(self.lang, "Не удалось обновить меню Проводника")
+                                ),
+                            };
+                        }
                     }
                     let hint = match config::config_file() {
                         Some(path) if config::portable() => format!(
@@ -4588,12 +4593,22 @@ fn truncate_chars(value: &str, max: usize) -> String {
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let font_path = |name: &str| format!("{windir}\\Fonts\\{name}");
+    #[cfg(target_os = "linux")]
+    let dir = PathBuf::from("/usr/share/fonts");
+    #[cfg(not(target_os = "linux"))]
+    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("Fonts");
 
-    // Шрифты, которых нет в egui по умолчанию: кириллица (в том числе казахские
-    // буквы), китайские, японские и корейские иероглифы. Отсутствующие файлы
-    // просто пропускаются — приложение продолжит работать на встроенном шрифте.
+    #[cfg(target_os = "linux")]
+    const PRIMARY: [&str; 2] = [
+        "truetype/dejavu/DejaVuSans.ttf",
+        "truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    #[cfg(not(target_os = "linux"))]
+    const PRIMARY: [&str; 2] = ["segoeui.ttf", "consola.ttf"];
+    #[cfg(target_os = "linux")]
+    const FALLBACKS: &[(&str, &str)] = &[("noto-cjk", "opentype/noto/NotoSansCJK-Regular.ttc")];
+    #[cfg(not(target_os = "linux"))]
     const FALLBACKS: &[(&str, &str)] = &[
         ("msyh", "msyh.ttc"),
         ("simsun", "simsun.ttc"),
@@ -4602,27 +4617,18 @@ fn install_fonts(ctx: &egui::Context) {
         ("malgun", "malgun.ttf"),
     ];
 
-    if let Ok(bytes) = std::fs::read(font_path("segoeui.ttf")) {
-        fonts.font_data.insert(
-            "segoe".to_string(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "segoe".to_string());
-        }
-    }
-    if let Ok(bytes) = std::fs::read(font_path("consola.ttf")) {
-        fonts.font_data.insert(
-            "consolas".to_string(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            family.insert(0, "consolas".to_string());
+    for (file, family) in PRIMARY.into_iter().zip([
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+    ]) {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(file.into(), egui::FontData::from_owned(bytes).into());
+            fonts.families.entry(family).or_default().insert(0, file.into());
         }
     }
 
     for (name, file) in FALLBACKS {
-        let Ok(bytes) = std::fs::read(font_path(file)) else {
+        let Ok(bytes) = std::fs::read(dir.join(file)) else {
             continue;
         };
         fonts.font_data.insert(
@@ -4642,6 +4648,9 @@ fn install_fonts(ctx: &egui::Context) {
 fn setup_style(ctx: &egui::Context, theme: &str) {
     let light = match theme {
         "light" => true,
+        #[cfg(target_os = "linux")]
+        "system" => ctx.system_theme() == Some(egui::Theme::Light),
+        #[cfg(not(target_os = "linux"))]
         "system" => system_uses_light(),
         _ => false,
     };
@@ -4696,6 +4705,7 @@ fn setup_style(ctx: &egui::Context, theme: &str) {
 }
 
 /// Светлая ли тема оформления Windows (для варианта «Системная»).
+#[cfg(not(target_os = "linux"))]
 fn system_uses_light() -> bool {
     #[cfg(windows)]
     {
@@ -4799,13 +4809,27 @@ fn reveal_in_explorer(path: &Path) {
             .creation_flags(0x0800_0000)
             .spawn();
     }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
+    #[cfg(target_os = "linux")]
+    if let Ok(target) = std::path::absolute(path) {
+        let dir = if target.is_dir() {
+            &target
+        } else {
+            target.parent().unwrap_or(&target)
+        };
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(dir);
+        std::thread::spawn(move || {
+            if let Err(err) = command.status() {
+                tracing::warn!("xdg-open: {err}");
+            }
+        });
     }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = path;
 }
 
 /// Расширения, для которых добавляется пункт «Открыть в TrackCut».
+#[cfg(windows)]
 const SHELL_EXTS: [&str; 6] = ["mkv", "mp4", "mov", "webm", "avi", "ts"];
 
 #[cfg(windows)]

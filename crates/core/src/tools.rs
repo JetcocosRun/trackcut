@@ -75,6 +75,8 @@ impl ToolPaths {
 }
 
 fn locate(env_name: &str, exe_names: &[&str]) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let _ = exe_names;
     let env_key = format!("TRACKCUT_{}", env_name.to_ascii_uppercase());
     if let Ok(value) = std::env::var(&env_key) {
         let path = PathBuf::from(value);
@@ -83,6 +85,18 @@ fn locate(env_name: &str, exe_names: &[&str]) -> Option<PathBuf> {
         }
     }
 
+    // В Linux запускаем системные программы из PATH. Рабочий каталог
+    // может содержать загруженные вместе с видео посторонние файлы.
+    #[cfg(target_os = "linux")]
+    {
+        which::which(env_name).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    locate_bundle(exe_names)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn locate_bundle(exe_names: &[&str]) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd.join("tools"));
@@ -136,6 +150,7 @@ fn locate(env_name: &str, exe_names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "linux"))]
 fn search_dir(dir: &Path, exe_names: &[&str], depth: u8) -> Option<PathBuf> {
     for name in exe_names {
         let direct = dir.join(name);
@@ -178,6 +193,7 @@ fn search_dir(dir: &Path, exe_names: &[&str], depth: u8) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "linux"))]
 fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
