@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# Keep bundled libraries out of the GUI, graphics drivers and desktop helpers.
+dir=${0%/*}
+export LD_LIBRARY_PATH="$dir/lib"
+exec "$dir/bin/${0##*/}" "$@"

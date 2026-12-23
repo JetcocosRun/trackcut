@@ -140,6 +140,8 @@ F11 или двойной щелчок переключает полноэкра
 
 ### Linux x86-64
 
+**AppImage** включает FFmpeg и MKVToolNix. Разрешите запуск файла в его свойствах и откройте двойным щелчком. [Запуск без FUSE и требования](installer/linux/README.md#appimage-без-установки).
+
 Для Debian 13, Ubuntu 24.04 и Linux Mint 22 предусмотрен пакет `.deb`.
 Откройте его в установщике приложений или выполните в папке с пакетом
 `sudo apt install ./trackcut_1.0.0-1_amd64.deb`. Система установит FFmpeg и MKVToolNix.

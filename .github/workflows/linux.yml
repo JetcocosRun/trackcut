@@ -18,7 +18,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libasound2-dev ffmpeg mkvtoolnix dpkg-dev xvfb xauth x11-utils desktop-file-utils libglib2.0-bin shared-mime-info
+          sudo apt-get install -y squashfs-tools build-essential pkg-config libasound2-dev ffmpeg mkvtoolnix dpkg-dev xvfb xauth x11-utils desktop-file-utils libglib2.0-bin shared-mime-info
           rustup update stable
           rustup default stable
       - run: cargo test --workspace --locked
@@ -31,4 +31,11 @@ jobs:
         with:
           name: trackcut-linux-amd64
           path: dist/*.deb
+          if-no-files-found: error
+      - run: ./installer/linux/build-appimage.sh
+      - run: ./installer/linux/test-appimage.sh dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trackcut-appimage-x86_64
+          path: dist/*.AppImage
           if-no-files-found: error

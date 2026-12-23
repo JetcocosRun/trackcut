@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=${APPDIR:-$(CDPATH= cd -- "$(dirname "$0")" && pwd)}
+export TRACKCUT_FFMPEG="${TRACKCUT_FFMPEG:-$root/usr/tools/ffmpeg}"
+export TRACKCUT_FFPROBE="${TRACKCUT_FFPROBE:-$root/usr/tools/ffprobe}"
+export TRACKCUT_MKVMERGE="${TRACKCUT_MKVMERGE:-$root/usr/tools/mkvmerge}"
+if [ "${1:-}" = --cli ]; then
+    shift
+    exec "$root/usr/bin/trackcut-cli" "$@"
+fi
+exec "$root/usr/bin/trackcut" "$@"
